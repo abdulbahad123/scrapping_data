@@ -1,0 +1,984 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { io } from 'socket.io-client';
+import {
+  Briefcase,
+  MapPin,
+  Clock,
+  Play,
+  Square,
+  Globe,
+  CheckCircle,
+  XCircle,
+  UserCheck,
+  Terminal,
+  Filter,
+  Search,
+  Layers,
+  FileText,
+  ExternalLink,
+  ShieldCheck,
+  ShieldAlert,
+  Zap,
+  Code,
+  Trash2,
+  Bot,
+  MessageSquare,
+  Sparkles,
+  HelpCircle,
+  CheckCircle2,
+  X,
+  Calendar,
+  CalendarDays,
+  AlarmClock,
+  Send
+} from 'lucide-react';
+
+const socket = io();
+
+function formatDateTime(dateStr) {
+  if (!dateStr) return null;
+  try {
+    const d = new Date(dateStr);
+    if (isNaN(d.getTime())) return null;
+    return d.toLocaleString('en-US', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true
+    });
+  } catch {
+    return null;
+  }
+}
+
+export default function App() {
+  // Settings & Parameters State
+  const [settings, setSettings] = useState({
+    jobRole: 'Full Stack Developer',
+    location: 'Chennai, India',
+    experience: '0-2 Yrs',
+    freshnessDays: '7',
+    companyType: 'All',
+    dryRun: false,
+    applySpeed: 'fast',
+    techStackKeywords: 'React, Node, Next, Express, MongoDB, JavaScript, TypeScript',
+    platforms: { naukri: true, linkedin: true, indeed: true },
+    userProfile: {
+      fullName: 'Abdul Bahad',
+      email: 'abdulbahad@nooryak.com',
+      phone: '+91 9876543210',
+      portfolioUrl: 'https://abdulbahaddev.vercel.app/',
+      resumePath: 'D:\\jobautomatic\\Abdulbahad_resume.pdf',
+      expectedCtc: '10-14 LPA',
+      noticePeriod: 'Immediate / 15 Days',
+      skills: 'React.js, Node.js, Express.js, MongoDB, Next.js, JavaScript, TypeScript'
+    }
+  });
+
+  // Automated Scheduler State
+  const [scheduleSettings, setScheduleSettings] = useState({
+    scheduleEnabled: false,
+    scheduleTime: '10:00',
+    scheduleDays: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri']
+  });
+
+  // Session Login Status State
+  const [sessionStatuses, setSessionStatuses] = useState({
+    naukri: false,
+    linkedin: false,
+    indeed: false
+  });
+
+  // System Execution State
+  const [isRunning, setIsRunning] = useState(false);
+  const [stats, setStats] = useState({ discovered: 0, applied: 0, failed: 0, skippedStale: 0 });
+  const [jobs, setJobs] = useState([]);
+  const [logs, setLogs] = useState([]);
+  const [sessionModalOpen, setSessionModalOpen] = useState(false);
+  const [qaModalJob, setQaModalJob] = useState(null);
+  const [activeTab, setActiveTab] = useState('all');
+  const [searchFilter, setSearchFilter] = useState('');
+
+  const terminalEndRef = useRef(null);
+
+  const fetchSessionStatuses = () => {
+    fetch('/api/session-status')
+      .then(res => res.json())
+      .then(data => data && setSessionStatuses(data))
+      .catch(() => {});
+  };
+
+  // Fetch initial state
+  useEffect(() => {
+    fetch('/api/settings').then(res => res.json()).then(data => data && setSettings(prev => ({ ...prev, ...data })));
+    fetch('/api/schedule').then(res => res.json()).then(data => data && setScheduleSettings(data)).catch(() => {});
+    fetch('/api/stats').then(res => res.json()).then(data => {
+      setStats(data);
+      setIsRunning(data.isRunning);
+    });
+    fetch('/api/jobs').then(res => res.json()).then(data => setJobs(data || []));
+    fetch('/api/logs').then(res => res.json()).then(data => setLogs(data || []));
+    fetchSessionStatuses();
+  }, []);
+
+  // Socket.IO Listeners
+  useEffect(() => {
+    socket.on('log', (newLog) => {
+      setLogs(prev => [newLog, ...prev.slice(0, 200)]);
+    });
+
+    socket.on('job_discovered', (newJob) => {
+      setJobs(prev => [newJob, ...prev.filter(j => j.job_url !== newJob.job_url)]);
+    });
+
+    socket.on('stats_updated', (newStats) => {
+      setStats(newStats);
+    });
+
+    socket.on('jobs_updated', (newJobs) => {
+      setJobs(newJobs || []);
+    });
+
+    socket.on('logs_updated', (newLogs) => {
+      setLogs(newLogs || []);
+    });
+
+    socket.on('status_change', (data) => {
+      setIsRunning(data.isRunning);
+    });
+
+    return () => {
+      socket.off('log');
+      socket.off('job_discovered');
+      socket.off('stats_updated');
+      socket.off('jobs_updated');
+      socket.off('logs_updated');
+      socket.off('status_change');
+    };
+  }, []);
+
+  const handleSaveSettings = async (newSettings) => {
+    setSettings(newSettings);
+    await fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(newSettings)
+    });
+  };
+
+  const handleSaveSchedule = async (newSchedule) => {
+    setScheduleSettings(newSchedule);
+    await fetch('/api/schedule', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(newSchedule)
+    });
+  };
+
+  const handleStart = async () => {
+    await handleSaveSettings(settings);
+    await fetch('/api/start', { method: 'POST' });
+  };
+
+  const handleStop = async () => {
+    await fetch('/api/stop', { method: 'POST' });
+  };
+
+  const handleClearData = async () => {
+    if (window.confirm('Are you sure you want to clear all discovered jobs, application records, and activity logs?')) {
+      try {
+        const res = await fetch('/api/clear-data', { method: 'POST' });
+        const data = await res.json();
+        if (data.success) {
+          setJobs([]);
+          setLogs([]);
+          setStats({ discovered: 0, applied: 0, failed: 0, skippedStale: 0 });
+        }
+      } catch (err) {
+        console.error('Failed to clear data:', err);
+      }
+    }
+  };
+
+  const handleCleanAppliedJobs = async () => {
+    try {
+      const res = await fetch('/api/clean-applied-jobs', { method: 'POST' });
+      const data = await res.json();
+      if (data.success) {
+        fetch('/api/jobs').then(r => r.json()).then(d => setJobs(d || []));
+        fetch('/api/stats').then(r => r.json()).then(d => setStats(d));
+      }
+    } catch (err) {
+      console.error('Failed to clean applied jobs:', err);
+    }
+  };
+
+  const handleLaunchSession = async (platform) => {
+    await fetch('/api/launch-session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ platform })
+    });
+    setTimeout(fetchSessionStatuses, 3000);
+  };
+
+  const toggleScheduleDay = (day) => {
+    const currentDays = scheduleSettings.scheduleDays || [];
+    let updated = [];
+    if (currentDays.includes(day)) {
+      updated = currentDays.filter(d => d !== day);
+    } else {
+      updated = [...currentDays, day];
+    }
+    handleSaveSchedule({ ...scheduleSettings, scheduleDays: updated });
+  };
+
+  // Filtered jobs list
+  const filteredJobs = jobs.filter(j => {
+    const matchesSearch = j.title?.toLowerCase().includes(searchFilter.toLowerCase()) ||
+                          j.company?.toLowerCase().includes(searchFilter.toLowerCase()) ||
+                          j.platform?.toLowerCase().includes(searchFilter.toLowerCase());
+    
+    if (activeTab === 'applied') return matchesSearch && j.status === 'applied';
+    if (activeTab === 'bot_replied') return matchesSearch && (j.bot_replied === 1 || (j.bot_qa && Array.isArray(j.bot_qa) && j.bot_qa.length > 0));
+    if (activeTab === 'discovered') return matchesSearch && j.status === 'discovered';
+    if (activeTab === 'skipped') return matchesSearch && j.status === 'skipped_stale';
+    return matchesSearch;
+  });
+
+  const weekDays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+
+  return (
+    <div className="min-h-screen p-3 sm:p-6 md:p-8 max-w-7xl mx-auto space-y-4 sm:space-y-6 touch-scroll">
+      
+      {/* HEADER BAR */}
+      <header className="glass-card rounded-2xl p-4 sm:p-6 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 border border-indigo-500/20">
+        <div className="flex items-center gap-3 sm:gap-4">
+          <div className="p-2.5 sm:p-3 bg-indigo-600/20 text-indigo-400 rounded-xl border border-indigo-500/30 animate-pulse shrink-0">
+            <Layers className="w-6 h-6 sm:w-8 sm:h-8" />
+          </div>
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-xl sm:text-2xl font-bold tracking-tight bg-gradient-to-r from-indigo-400 via-purple-400 to-pink-400 bg-clip-text text-transparent">
+                JobAutomatic Engine
+              </h1>
+              <span className="px-2 py-0.5 rounded-full text-[10px] bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-semibold shrink-0">
+                Abdul Bahad Profile
+              </span>
+            </div>
+            <p className="text-[11px] sm:text-xs text-slate-400 font-mono mt-0.5 flex flex-wrap items-center gap-2 sm:gap-3">
+              <span>Freshness: &lt; {settings.freshnessDays} Days</span>
+              <span>•</span>
+              <a href="https://abdulbahaddev.vercel.app/" target="_blank" rel="noreferrer" className="text-indigo-400 hover:underline flex items-center gap-1">
+                abdulbahaddev.vercel.app <ExternalLink className="w-3 h-3" />
+              </a>
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 sm:gap-3 w-full md:w-auto justify-between md:justify-end">
+          <button
+            onClick={handleCleanAppliedJobs}
+            className="px-3 py-1.5 sm:py-2 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 text-xs font-semibold rounded-xl border border-amber-500/30 flex items-center gap-1.5 transition shadow-sm"
+            title="Clean unverified applied jobs from list"
+          >
+            <ShieldCheck className="w-3.5 h-3.5 text-amber-400" />
+            Re-Verify Applied List
+          </button>
+
+          <button
+            onClick={handleClearData}
+            className="px-3 py-1.5 sm:py-2 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 text-xs font-semibold rounded-xl border border-rose-500/30 flex items-center gap-1.5 transition shadow-sm"
+            title="Clear all application data, logs, and statistics"
+          >
+            <Trash2 className="w-3.5 h-3.5 text-rose-400" />
+            Clear Data
+          </button>
+
+          <div className={`px-3 py-1.5 sm:py-2 rounded-full text-[11px] sm:text-xs font-semibold flex items-center gap-2 border ${
+            isRunning ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30 animate-glow' : 'bg-slate-800 text-slate-400 border-slate-700'
+          }`}>
+            <span className={`w-2 h-2 rounded-full ${isRunning ? 'bg-emerald-400 animate-ping' : 'bg-slate-500'}`}></span>
+            {isRunning ? 'ENGINE ACTIVE' : 'ENGINE IDLE'}
+          </div>
+
+          <button
+            onClick={() => {
+              fetchSessionStatuses();
+              setSessionModalOpen(true);
+            }}
+            className="px-3.5 py-1.5 sm:py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium rounded-xl border border-slate-700 flex items-center gap-1.5 transition"
+          >
+            <UserCheck className="w-4 h-4 text-indigo-400" />
+            Session Login Setup
+          </button>
+        </div>
+      </header>
+
+      {/* USER PROFILE & RESUME STATUS CARD */}
+      <div className="glass-card rounded-2xl p-4 border border-indigo-500/20 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 bg-indigo-950/20">
+        <div className="flex items-center gap-3">
+          <div className="p-2 bg-indigo-500/10 text-indigo-400 rounded-xl shrink-0">
+            <FileText className="w-5 h-5" />
+          </div>
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-bold text-slate-200">Active Resume:</span>
+              <code className="text-[11px] font-mono text-emerald-400 break-all">Abdulbahad_resume.pdf</code>
+            </div>
+            <p className="text-[10px] sm:text-[11px] text-slate-400 mt-0.5">
+              Stack: React.js, Node.js, Express.js, MongoDB, Next.js, JavaScript, TypeScript
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <a
+            href="https://abdulbahaddev.vercel.app/"
+            target="_blank"
+            rel="noreferrer"
+            className="px-3 py-1.5 bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-300 text-xs font-semibold rounded-lg border border-indigo-500/30 flex items-center gap-1.5 transition"
+          >
+            View Live Portfolio <ExternalLink className="w-3.5 h-3.5" />
+          </a>
+        </div>
+      </div>
+
+      {/* PLATFORM SESSION LOGIN STATUS BAR */}
+      <div className="glass-card rounded-2xl p-4 border border-slate-800 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+        <span className="text-xs font-bold text-slate-300 flex items-center gap-2 shrink-0">
+          <UserCheck className="w-4 h-4 text-indigo-400" />
+          Platform Login Sessions:
+        </span>
+
+        <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+          {['naukri', 'linkedin', 'indeed'].map((plat) => {
+            const isReady = sessionStatuses[plat];
+            return (
+              <div
+                key={plat}
+                className={`px-2.5 py-1 rounded-xl border text-[11px] font-semibold flex items-center gap-1.5 capitalize ${
+                  isReady
+                    ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                    : 'bg-amber-500/10 text-amber-400 border-amber-500/30'
+                }`}
+              >
+                {isReady ? <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" /> : <ShieldAlert className="w-3.5 h-3.5 text-amber-400" />}
+                <span>{plat}</span>
+                <span className={`text-[9px] px-1 py-0.2 rounded font-mono ${isReady ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'}`}>
+                  {isReady ? 'ACTIVE' : 'LOGIN NEEDED'}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* STATS CARDS */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+        <div className="glass-card glass-card-hover p-4 sm:p-5 rounded-2xl border border-blue-500/20">
+          <div className="flex justify-between items-start">
+            <div>
+              <p className="text-[11px] sm:text-xs font-medium text-slate-400">Total Discovered</p>
+              <h3 className="text-xl sm:text-2xl font-extrabold text-blue-400 mt-1">{stats.discovered}</h3>
+            </div>
+            <div className="p-2 bg-blue-500/10 text-blue-400 rounded-lg"><Search className="w-4 h-4 sm:w-5 sm:h-5" /></div>
+          </div>
+        </div>
+
+        <div className="glass-card glass-card-hover p-4 sm:p-5 rounded-2xl border border-emerald-500/20">
+          <div className="flex justify-between items-start">
+            <div>
+              <p className="text-[11px] sm:text-xs font-medium text-slate-400">Applications Submitted</p>
+              <h3 className="text-xl sm:text-2xl font-extrabold text-emerald-400 mt-1">{stats.applied}</h3>
+            </div>
+            <div className="p-2 bg-emerald-500/10 text-emerald-400 rounded-lg"><CheckCircle className="w-4 h-4 sm:w-5 sm:h-5" /></div>
+          </div>
+        </div>
+
+        <div className="glass-card glass-card-hover p-4 sm:p-5 rounded-2xl border border-amber-500/20">
+          <div className="flex justify-between items-start">
+            <div>
+              <p className="text-[11px] sm:text-xs font-medium text-slate-400">Skipped (&gt; 7 Days Old)</p>
+              <h3 className="text-xl sm:text-2xl font-extrabold text-amber-400 mt-1">{stats.skippedStale}</h3>
+            </div>
+            <div className="p-2 bg-amber-500/10 text-amber-400 rounded-lg"><Clock className="w-4 h-4 sm:w-5 sm:h-5" /></div>
+          </div>
+        </div>
+
+        <div className="glass-card glass-card-hover p-4 sm:p-5 rounded-2xl border border-rose-500/20">
+          <div className="flex justify-between items-start">
+            <div>
+              <p className="text-[11px] sm:text-xs font-medium text-slate-400">Application Errors</p>
+              <h3 className="text-xl sm:text-2xl font-extrabold text-rose-400 mt-1">{stats.failed}</h3>
+            </div>
+            <div className="p-2 bg-rose-500/10 text-rose-400 rounded-lg"><XCircle className="w-4 h-4 sm:w-5 sm:h-5" /></div>
+          </div>
+        </div>
+      </div>
+
+      {/* AUTOMATED TIME & DAY SCHEDULER PANEL */}
+      <div className="glass-card rounded-2xl p-4 sm:p-6 border border-purple-500/30 space-y-4 bg-purple-950/10">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-purple-500/20 pb-3">
+          <div className="flex items-center gap-2">
+            <AlarmClock className="w-5 h-5 text-purple-400 animate-bounce" />
+            <div>
+              <h2 className="text-base sm:text-lg font-bold text-slate-100">Automated Daily Scheduler</h2>
+              <p className="text-[11px] text-slate-400">Auto-applies to jobs at your chosen time & days without manual clicks</p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <label className="text-xs font-bold text-purple-300 flex items-center gap-2 cursor-pointer bg-purple-950/40 px-3 py-1.5 rounded-xl border border-purple-500/30">
+              <span>Enable Scheduled Auto-Apply</span>
+              <input
+                type="checkbox"
+                checked={scheduleSettings.scheduleEnabled}
+                onChange={e => handleSaveSchedule({ ...scheduleSettings, scheduleEnabled: e.target.checked })}
+                className="w-4 h-4 accent-purple-500 rounded cursor-pointer"
+              />
+            </label>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-center">
+          {/* Schedule Time Picker */}
+          <div>
+            <label className="text-xs font-medium text-slate-300 mb-1 block flex items-center gap-1.5">
+              <Clock className="w-3.5 h-3.5 text-purple-400" />
+              <span>Daily Run Time</span>
+            </label>
+            <input
+              type="time"
+              value={scheduleSettings.scheduleTime}
+              onChange={e => handleSaveSchedule({ ...scheduleSettings, scheduleTime: e.target.value })}
+              className="w-full bg-slate-900 border border-purple-500/40 rounded-xl px-3 py-2 text-sm text-purple-200 font-mono font-bold focus:outline-none focus:border-purple-500"
+            />
+          </div>
+
+          {/* Schedule Active Days Selector */}
+          <div className="sm:col-span-2">
+            <label className="text-xs font-medium text-slate-300 mb-1 block flex items-center gap-1.5">
+              <CalendarDays className="w-3.5 h-3.5 text-purple-400" />
+              <span>Active Scheduled Days</span>
+            </label>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {weekDays.map(day => {
+                const isSelected = (scheduleSettings.scheduleDays || []).includes(day);
+                return (
+                  <button
+                    key={day}
+                    onClick={() => toggleScheduleDay(day)}
+                    className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition border ${
+                      isSelected
+                        ? 'bg-purple-600 text-white border-purple-500 shadow-md shadow-purple-600/30'
+                        : 'bg-slate-900 text-slate-400 border-slate-800 hover:border-slate-700'
+                    }`}
+                  >
+                    {day}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        {/* Schedule Status Banner */}
+        <div className={`p-3 rounded-xl border text-xs font-medium flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 ${
+          scheduleSettings.scheduleEnabled
+            ? 'bg-purple-500/10 text-purple-200 border-purple-500/30'
+            : 'bg-slate-900 text-slate-400 border-slate-800'
+        }`}>
+          <div className="flex items-center gap-2">
+            <span className={`w-2.5 h-2.5 rounded-full ${scheduleSettings.scheduleEnabled ? 'bg-purple-400 animate-ping' : 'bg-slate-500'}`}></span>
+            <span>
+              {scheduleSettings.scheduleEnabled
+                ? `⏰ Active Schedule: Auto-runs every ${scheduleSettings.scheduleDays?.join(', ')} at ${scheduleSettings.scheduleTime}`
+                : '⏸️ Automatic Scheduler is currently paused.'}
+            </span>
+          </div>
+          <span className="text-[10px] font-mono text-purple-400">
+            {scheduleSettings.scheduleEnabled ? 'AUTOMATION ENABLED' : 'MANUAL MODE'}
+          </span>
+        </div>
+      </div>
+
+      {/* PARAMETERS CONTROL PANEL */}
+      <div className="glass-card rounded-2xl p-4 sm:p-6 border border-slate-800 space-y-6">
+        <div className="flex items-center justify-between border-b border-slate-800/80 pb-4">
+          <div className="flex items-center gap-2">
+            <Filter className="w-5 h-5 text-indigo-400" />
+            <h2 className="text-base sm:text-lg font-bold text-slate-100">Job Target Parameters</h2>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <label className="text-xs text-slate-400 flex items-center gap-2 cursor-pointer">
+              <span>Dry Run (Preview)</span>
+              <input
+                type="checkbox"
+                checked={settings.dryRun}
+                onChange={e => handleSaveSettings({ ...settings, dryRun: e.target.checked })}
+                className="w-4 h-4 accent-indigo-500 rounded cursor-pointer"
+              />
+            </label>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          {/* Role */}
+          <div>
+            <label className="text-xs font-medium text-slate-400 mb-1 block">Target Job Role</label>
+            <div className="relative">
+              <Briefcase className="w-4 h-4 absolute left-3 top-3 text-slate-500" />
+              <input
+                type="text"
+                value={settings.jobRole}
+                onChange={e => setSettings({ ...settings, jobRole: e.target.value })}
+                className="w-full bg-slate-900 border border-slate-800 rounded-xl pl-9 pr-3 py-2 text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
+                placeholder="Full Stack Developer"
+              />
+            </div>
+          </div>
+
+          {/* Target Tech Stack Keywords Filter */}
+          <div>
+            <label className="text-xs font-medium text-indigo-400 mb-1 block flex items-center gap-1">
+              <Code className="w-3.5 h-3.5 text-indigo-400" />
+              <span>Target Tech Stack Filter</span>
+            </label>
+            <input
+              type="text"
+              value={settings.techStackKeywords}
+              onChange={e => setSettings({ ...settings, techStackKeywords: e.target.value })}
+              className="w-full bg-slate-900 border border-indigo-500/40 rounded-xl px-3 py-2 text-sm text-slate-100 focus:outline-none focus:border-indigo-500 font-mono text-xs"
+              placeholder="React, Node, Next, Express, MongoDB, JavaScript"
+            />
+          </div>
+
+          {/* Location */}
+          <div>
+            <label className="text-xs font-medium text-slate-400 mb-1 block">Target Location</label>
+            <div className="relative">
+              <MapPin className="w-4 h-4 absolute left-3 top-3 text-slate-500" />
+              <input
+                type="text"
+                value={settings.location}
+                onChange={e => setSettings({ ...settings, location: e.target.value })}
+                className="w-full bg-slate-900 border border-slate-800 rounded-xl pl-9 pr-3 py-2 text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
+                placeholder="Bangalore, Chennai, Remote, India"
+              />
+            </div>
+          </div>
+
+          {/* Apply Speed Mode */}
+          <div>
+            <label className="text-xs font-medium text-emerald-400 mb-1 block flex items-center gap-1">
+              <Zap className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Apply Speed Mode</span>
+            </label>
+            <select
+              value={settings.applySpeed}
+              onChange={e => setSettings({ ...settings, applySpeed: e.target.value })}
+              className="w-full bg-slate-900 border border-emerald-500/40 rounded-xl px-3 py-2 text-sm text-emerald-300 font-semibold focus:outline-none focus:border-emerald-500"
+            >
+              <option value="fast">⚡ Ultra Fast Mode (600ms Delays)</option>
+              <option value="standard">🐢 Standard Mode (2s Delays)</option>
+            </select>
+          </div>
+        </div>
+
+        {/* Platform Selection Toggles */}
+        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 pt-2">
+          <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+            <span className="text-xs text-slate-400 font-medium">Target Platforms:</span>
+            {['naukri', 'linkedin', 'indeed'].map((plat) => (
+              <label key={plat} className="flex items-center gap-2 bg-slate-900/80 px-3 py-1.5 rounded-lg border border-slate-800 text-xs capitalize cursor-pointer hover:border-slate-700">
+                <input
+                  type="checkbox"
+                  checked={settings.platforms?.[plat] ?? true}
+                  onChange={e => setSettings({
+                    ...settings,
+                    platforms: { ...settings.platforms, [plat]: e.target.checked }
+                  })}
+                  className="accent-indigo-500 rounded cursor-pointer"
+                />
+                {plat}
+              </label>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-3 w-full sm:w-auto justify-end">
+            {!isRunning ? (
+              <button
+                onClick={handleStart}
+                className="w-full sm:w-auto px-6 py-2.5 bg-gradient-to-r from-emerald-500 to-indigo-600 hover:from-emerald-600 hover:to-indigo-700 text-white font-semibold text-sm rounded-xl flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/25 transition"
+              >
+                <Play className="w-4 h-4 fill-white" />
+                {settings.dryRun ? 'Start Dry-Run Search' : 'Start Fast Auto-Apply Engine'}
+              </button>
+            ) : (
+              <button
+                onClick={handleStop}
+                className="w-full sm:w-auto px-6 py-2.5 bg-rose-600 hover:bg-rose-700 text-white font-semibold text-sm rounded-xl flex items-center justify-center gap-2 shadow-lg shadow-rose-600/20 transition"
+              >
+                <Square className="w-4 h-4 fill-white" />
+                Stop Execution
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* MAIN TWO COLUMN SECTION: LIVE TERMINAL & JOBS TABLE */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        
+        {/* LIVE TERMINAL LOGS */}
+        <div className="glass-card rounded-2xl p-4 sm:p-5 border border-slate-800 flex flex-col h-[420px] sm:h-[520px]">
+          <div className="flex items-center justify-between border-b border-slate-800 pb-3 mb-3">
+            <div className="flex items-center gap-2">
+              <Terminal className="w-4 h-4 text-emerald-400" />
+              <h3 className="text-sm font-bold text-slate-200">Live Activity Terminal</h3>
+            </div>
+            <span className="text-[10px] text-slate-500 font-mono">Real-time Stream</span>
+          </div>
+
+          <div className="flex-1 bg-slate-950/80 rounded-xl p-3 sm:p-4 font-mono text-[11px] sm:text-xs overflow-y-auto space-y-2 border border-slate-900 touch-scroll">
+            {logs.length === 0 ? (
+              <p className="text-slate-600 italic">No activity logs yet. Click "Start" or configure daily schedule...</p>
+            ) : (
+              logs.map((log, index) => (
+                <div key={index} className="flex items-start gap-2 leading-relaxed break-all">
+                  <span className="text-slate-500 text-[10px] shrink-0">[{log.timestamp || 'LOG'}]</span>
+                  <span className={`shrink-0 text-[10px] font-bold ${
+                    log.level === 'error' ? 'text-rose-400' :
+                    log.level === 'success' ? 'text-emerald-400' :
+                    log.level === 'warning' ? 'text-amber-400' : 'text-indigo-400'
+                  }`}>
+                    [{log.platform || 'SYS'}]
+                  </span>
+                  <span className={`${
+                    log.level === 'error' ? 'text-rose-300' :
+                    log.level === 'success' ? 'text-emerald-300' :
+                    log.level === 'warning' ? 'text-amber-300' : 'text-slate-300'
+                  }`}>
+                    {log.message}
+                  </span>
+                </div>
+              ))
+            )}
+            <div ref={terminalEndRef} />
+          </div>
+        </div>
+
+        {/* DISCOVERED & APPLIED JOBS TABLE */}
+        <div className="lg:col-span-2 glass-card rounded-2xl p-4 sm:p-5 border border-slate-800 flex flex-col h-[460px] sm:h-[520px]">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3 mb-3">
+            {/* Tabs */}
+            <div className="flex flex-wrap items-center gap-1.5 bg-slate-900/80 p-1 rounded-xl border border-slate-800 overflow-x-auto touch-scroll">
+              {['all', 'applied', 'bot_replied', 'discovered', 'skipped'].map(tab => (
+                <button
+                  key={tab}
+                  onClick={() => setActiveTab(tab)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-lg transition flex items-center gap-1.5 shrink-0 ${
+                    activeTab === tab
+                      ? tab === 'bot_replied'
+                        ? 'bg-purple-600 text-white shadow-md shadow-purple-500/30'
+                        : 'bg-indigo-600 text-white shadow'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {tab === 'bot_replied' ? (
+                    <>
+                      <Bot className="w-3.5 h-3.5 text-purple-300" />
+                      <span>Bot Replied</span>
+                    </>
+                  ) : (
+                    <span className="capitalize">{tab}</span>
+                  )}
+                </button>
+              ))}
+            </div>
+
+            {/* Search Input */}
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 absolute left-3 top-2.5 text-slate-500" />
+              <input
+                type="text"
+                value={searchFilter}
+                onChange={e => setSearchFilter(e.target.value)}
+                placeholder="Filter by title/company..."
+                className="bg-slate-900 border border-slate-800 rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 w-full sm:w-48"
+              />
+            </div>
+          </div>
+
+          <div className="flex-1 overflow-x-auto overflow-y-auto touch-scroll">
+            <table className="w-full text-left text-xs text-slate-300 min-w-[700px]">
+              <thead className="bg-slate-900/80 text-slate-400 font-semibold sticky top-0 uppercase text-[10px]">
+                <tr>
+                  <th className="p-3">Job Title</th>
+                  <th className="p-3">Company</th>
+                  <th className="p-3">Platform</th>
+                  <th className="p-3">Date & Time</th>
+                  <th className="p-3">Status</th>
+                  <th className="p-3 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/60 font-sans">
+                {filteredJobs.length === 0 ? (
+                  <tr>
+                    <td colSpan="6" className="text-center py-12 text-slate-500">
+                      No job postings match the criteria.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredJobs.map((job) => {
+                    const hasBotQa = job.bot_replied === 1 || (job.bot_qa && Array.isArray(job.bot_qa) && job.bot_qa.length > 0);
+                    const formattedDate = formatDateTime(job.applied_at || job.created_at);
+                    
+                    return (
+                      <tr key={job.id || job.job_url} className="hover:bg-slate-800/40 transition">
+                        <td className="p-3 font-semibold text-slate-100">
+                          <div className="flex flex-col gap-1">
+                            <span>{job.title}</span>
+                            {hasBotQa && (
+                              <button
+                                onClick={() => setQaModalJob(job)}
+                                className="w-fit px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-500/20 text-purple-300 border border-purple-500/40 hover:bg-purple-500/30 transition flex items-center gap-1"
+                              >
+                                <Bot className="w-3 h-3 text-purple-400" />
+                                <span>Bot Replied</span>
+                                <span className="px-1 py-0.2 rounded-full bg-purple-600/40 text-[9px]">
+                                  {Array.isArray(job.bot_qa) ? job.bot_qa.length : 1} Q&A
+                                </span>
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                        <td className="p-3 text-slate-400">{job.company}</td>
+                        <td className="p-3">
+                          <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700 font-mono text-[10px]">
+                            {job.platform}
+                          </span>
+                        </td>
+                        <td className="p-3 font-mono text-slate-300">
+                          <div className="flex flex-col gap-0.5">
+                            <span className="text-[11px] font-semibold text-indigo-300">
+                              {formattedDate || job.posted_text || 'Recent'}
+                            </span>
+                            {job.posted_text && (
+                              <span className="text-[9px] text-slate-500">Age: {job.posted_text}</span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="p-3">
+                          <div className="flex flex-col gap-1">
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold w-fit ${
+                              job.status === 'applied' ? 'badge-applied' :
+                              job.status === 'discovered' ? 'badge-discovered' :
+                              job.status === 'skipped_stale' ? 'badge-skipped' : 'badge-failed'
+                            }`}>
+                              {job.status}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="p-3 text-right">
+                          <div className="flex items-center justify-end gap-1.5">
+                            {hasBotQa && (
+                              <button
+                                onClick={() => setQaModalJob(job)}
+                                className="px-2.5 py-1 bg-purple-600/20 hover:bg-purple-600/30 text-purple-300 rounded-md text-[10px] font-semibold border border-purple-500/40 inline-flex items-center gap-1 transition shrink-0"
+                                title="View Bot Q&A History"
+                              >
+                                <MessageSquare className="w-3 h-3 text-purple-400" /> View Q&A
+                              </button>
+                            )}
+                            <a
+                              href={`https://wa.me/919360157880?text=${encodeURIComponent(
+                                job.status === 'applied'
+                                  ? `✅ *[JobAutomatic Applied!]*\n\n🎯 *Role:* ${job.title}\n🏢 *Company:* ${job.company}\n🌐 *Platform:* ${job.platform}\n🔗 *Link:* ${job.job_url}`
+                                  : `⚠️ *[JobAutomatic Action Needed]*\n\n🎯 *Matching Job:* ${job.title}\n🏢 *Company:* ${job.company}\n🌐 *Platform:* ${job.platform}\n📌 *Note:* Requires manual login / external form\n🔗 *Apply Link:* ${job.job_url}`
+                              )}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="px-2.5 py-1 bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 rounded-md text-[10px] font-semibold border border-emerald-500/40 inline-flex items-center gap-1 transition shrink-0"
+                              title="Send WhatsApp Alert to 9360157880"
+                            >
+                              WhatsApp <Send className="w-3 h-3 text-emerald-400" />
+                            </a>
+                            <a
+                              href={job.job_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-indigo-400 rounded-md text-[10px] font-medium border border-slate-700 inline-flex items-center gap-1 shrink-0"
+                            >
+                              View <Globe className="w-3 h-3" />
+                            </a>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+      </div>
+
+      {/* SESSION LOGIN MODAL */}
+      {sessionModalOpen && (
+        <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 z-50">
+          <div className="glass-card rounded-2xl p-5 sm:p-6 max-w-md w-full border border-indigo-500/30 space-y-4 max-h-[90vh] overflow-y-auto touch-scroll">
+            <div className="flex justify-between items-center border-b border-slate-800 pb-3">
+              <h3 className="font-bold text-base sm:text-lg text-slate-100">Interactive Session Setup</h3>
+              <button onClick={() => setSessionModalOpen(false)} className="text-slate-400 hover:text-white p-1">✕</button>
+            </div>
+            
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Launch a real browser window to log into your account <strong>ONCE</strong>. Your session cookies will be stored locally in <code className="text-indigo-400">./user_data/profiles/</code> so the bot can apply seamlessly on your behalf.
+            </p>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
+              {['Naukri', 'LinkedIn', 'Indeed'].map((plat) => {
+                const isReady = sessionStatuses[plat.toLowerCase()];
+                return (
+                  <button
+                    key={plat}
+                    onClick={() => handleLaunchSession(plat)}
+                    className={`p-3 border rounded-xl text-xs font-semibold flex flex-col items-center gap-2 transition ${
+                      isReady
+                        ? 'bg-slate-900 border-emerald-500/40 text-emerald-300 hover:bg-slate-800'
+                        : 'bg-slate-900 border-amber-500/40 text-amber-300 hover:bg-slate-800'
+                    }`}
+                  >
+                    <Globe className={`w-5 h-5 ${isReady ? 'text-emerald-400' : 'text-amber-400'}`} />
+                    <span>Log in to {plat}</span>
+                    <span className={`text-[9px] px-1.5 py-0.5 rounded font-mono ${isReady ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'}`}>
+                      {isReady ? '🟢 LOGGED IN' : '🟡 CLICK TO LOG IN'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <button
+              onClick={() => {
+                fetchSessionStatuses();
+                setSessionModalOpen(false);
+              }}
+              className="w-full py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 font-medium text-xs rounded-xl"
+            >
+              Done & Refresh Status
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* BOT REPLIED Q&A HISTORY MODAL */}
+      {qaModalJob && (
+        <div className="fixed inset-0 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 z-50">
+          <div className="glass-card rounded-2xl p-5 sm:p-6 max-w-2xl w-full border border-purple-500/40 space-y-4 sm:space-y-5 shadow-2xl shadow-purple-950/50 max-h-[90vh] overflow-y-auto touch-scroll">
+            
+            {/* Modal Header */}
+            <div className="flex justify-between items-start border-b border-slate-800 pb-4">
+              <div className="flex items-center gap-3">
+                <div className="p-2.5 sm:p-3 bg-purple-600/20 text-purple-400 rounded-xl border border-purple-500/30 shrink-0">
+                  <Bot className="w-5 h-5 sm:w-6 sm:h-6 animate-pulse" />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="font-bold text-sm sm:text-base text-slate-100">{qaModalJob.title}</h3>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] bg-purple-500/20 text-purple-300 border border-purple-500/40 font-semibold flex items-center gap-1">
+                      <Sparkles className="w-3 h-3 text-purple-400" /> Bot Answered
+                    </span>
+                  </div>
+                  <p className="text-[11px] sm:text-xs text-slate-400 mt-0.5 flex flex-wrap items-center gap-2 font-mono">
+                    <span>{qaModalJob.company}</span>
+                    <span>•</span>
+                    <span>{qaModalJob.platform}</span>
+                    <span>•</span>
+                    <span>{formatDateTime(qaModalJob.applied_at || qaModalJob.created_at) || 'Recent'}</span>
+                  </p>
+                </div>
+              </div>
+
+              <button
+                onClick={() => setQaModalJob(null)}
+                className="p-1 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Questions & Answers Chat History Container */}
+            <div className="space-y-4 max-h-[350px] overflow-y-auto p-3 bg-slate-950/90 rounded-xl border border-slate-900 font-sans text-xs touch-scroll">
+              {(!qaModalJob.bot_qa || qaModalJob.bot_qa.length === 0) ? (
+                <div className="py-8 text-center text-slate-500 space-y-2">
+                  <HelpCircle className="w-8 h-8 mx-auto text-slate-600" />
+                  <p>No recorded chatbot history for this job listing.</p>
+                </div>
+              ) : (
+                qaModalJob.bot_qa.map((item, idx) => (
+                  <div key={idx} className="space-y-2 border-b border-slate-900 pb-4 last:border-b-0">
+                    
+                    {/* Recruiter Question Bubble */}
+                    <div className="flex items-start gap-2.5 max-w-[90%] sm:max-w-[85%]">
+                      <div className="w-7 h-7 rounded-full bg-slate-800 text-slate-300 flex items-center justify-center shrink-0 border border-slate-700 font-bold text-[10px]">
+                        HR
+                      </div>
+                      <div className="bg-slate-900 border border-slate-800 p-3 rounded-2xl rounded-tl-xs text-slate-200">
+                        <p className="text-[10px] font-bold text-indigo-400 mb-1 flex items-center gap-1">
+                          Recruiter Chatbot Question
+                        </p>
+                        <p className="leading-relaxed text-xs">{item.question || item.q || 'Question'}</p>
+                      </div>
+                    </div>
+
+                    {/* Bot Answer Bubble */}
+                    <div className="flex items-start gap-2.5 max-w-[90%] sm:max-w-[85%] ml-auto flex-row-reverse">
+                      <div className="w-7 h-7 rounded-full bg-purple-600/30 text-purple-300 flex items-center justify-center shrink-0 border border-purple-500/40 shrink-0">
+                        <Bot className="w-4 h-4" />
+                      </div>
+                      <div className="bg-purple-950/40 border border-purple-500/30 p-3 rounded-2xl rounded-tr-xs text-purple-100">
+                        <div className="flex items-center justify-between gap-3 mb-1">
+                          <p className="text-[10px] font-bold text-emerald-400 flex items-center gap-1">
+                            <CheckCircle2 className="w-3 h-3" /> Auto-Submitted Bot Answer
+                          </p>
+                          <span className="text-[9px] text-slate-400 font-mono">{item.timestamp || 'Just now'}</span>
+                        </div>
+                        <p className="leading-relaxed font-semibold text-xs text-emerald-300">
+                          "{item.answer || item.a || ''}"
+                        </p>
+                      </div>
+                    </div>
+
+                  </div>
+                ))
+              )}
+            </div>
+
+            {/* Modal Footer */}
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 border-t border-slate-800 pt-3 text-xs">
+              <span className="text-slate-400 font-mono text-[11px]">
+                Total Questions Answered: <strong className="text-purple-300">{Array.isArray(qaModalJob.bot_qa) ? qaModalJob.bot_qa.length : 0}</strong>
+              </span>
+
+              <button
+                onClick={() => setQaModalJob(null)}
+                className="w-full sm:w-auto px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-xl transition text-xs shadow-md shadow-indigo-600/20"
+              >
+                Close Q&A View
+              </button>
+            </div>
+
+          </div>
+        </div>
+      )}
+
+    </div>
+  );
+}
