@@ -35,8 +35,12 @@ import {
   Smartphone,
   RefreshCw,
   LogOut,
-  Lock
+  Lock,
+  Menu,
+  LayoutDashboard
 } from 'lucide-react';
+import ScrapeDataView from './components/ScrapeDataView';
+import BulkMessageView from './components/BulkMessageView';
 
 const socket = io();
 
@@ -115,6 +119,11 @@ export default function App() {
     setAuthUser('');
     setAuthState('unauthenticated');
   };
+
+  // Right-side navigation state
+  const [activeView, setActiveView] = useState('dashboard'); // dashboard | whatsapp | scrape | bulk | terminal
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [bulkJumpGroupId, setBulkJumpGroupId] = useState('');
 
   // Single Test WhatsApp Message State
   const [testWaPhone, setTestWaPhone] = useState('');
@@ -535,8 +544,120 @@ export default function App() {
     );
   }
 
+  const navItems = [
+    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, badge: null },
+    { id: 'whatsapp', label: 'WhatsApp Connection', icon: QrCode, dot: waStatus.status === 'open' ? 'bg-emerald-400' : 'bg-rose-400' },
+    { id: 'scrape', label: 'Scrape Data', icon: Search, badge: null },
+    { id: 'bulk', label: 'Bulk Message', icon: Send, badge: bulkProgress.running ? `${bulkProgress.sent}/${bulkProgress.total}` : null },
+    { id: 'terminal', label: 'Live Activity Terminal', icon: Terminal, badge: logs.length > 0 ? logs.length : null },
+  ];
+
+  const handleOpenView = (viewId) => {
+    setActiveView(viewId);
+    setMobileNavOpen(false);
+  };
+
   return (
-    <div className="min-h-screen p-3 sm:p-6 md:p-8 max-w-7xl mx-auto space-y-4 sm:space-y-6 touch-scroll">
+    <div className="min-h-screen p-3 sm:p-5 lg:p-6 max-w-[1520px] mx-auto touch-scroll">
+      <div className="flex flex-col lg:flex-row gap-4 sm:gap-5 items-start">
+        {/* RIGHT-SIDE NAVIGATION SIDEBAR (Desktop) */}
+        <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:shrink-0 lg:order-2 lg:sticky lg:top-6 glass-card rounded-2xl p-4 border border-indigo-500/20 space-y-2">
+          <div className="px-2 pb-3 mb-1 border-b border-slate-800/80">
+            <div className="text-xs font-bold text-slate-200 uppercase tracking-wider">Navigation</div>
+            <div className="text-[11px] text-slate-400 truncate mt-0.5">{authUser || 'Admin Panel'}</div>
+          </div>
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeView === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => handleOpenView(item.id)}
+                className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl text-xs font-bold transition border ${
+                  active
+                    ? 'bg-indigo-600/25 text-white border-indigo-500/50 shadow-sm'
+                    : 'bg-transparent text-slate-300 border-transparent hover:bg-slate-800/70 hover:text-white'
+                }`}
+              >
+                <span className="flex items-center gap-2.5 min-w-0">
+                  <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-indigo-300' : 'text-slate-400'}`} />
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {item.dot && <span className={`w-2 h-2 rounded-full shrink-0 ${item.dot}`} />}
+                {item.badge != null && (
+                  <span className="px-1.5 py-0.5 rounded-full bg-slate-800 text-[10px] font-mono text-emerald-300">
+                    {item.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+          <div className="pt-3 mt-2 border-t border-slate-800/80">
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 text-xs font-bold border border-rose-500/30 transition"
+            >
+              <LogOut className="w-3.5 h-3.5" /> Logout
+            </button>
+          </div>
+        </aside>
+
+        {/* MOBILE NAV DRAWER */}
+        {mobileNavOpen && (
+          <div className="fixed inset-0 z-50 lg:hidden bg-slate-950/80 backdrop-blur-sm flex justify-end">
+            <div className="w-72 max-w-[85vw] h-full bg-slate-950 border-l border-slate-800 p-4 flex flex-col gap-2">
+              <div className="flex items-center justify-between pb-3 mb-1 border-b border-slate-800">
+                <span className="text-sm font-bold text-white">Navigation</span>
+                <button
+                  type="button"
+                  onClick={() => setMobileNavOpen(false)}
+                  className="p-1.5 rounded-lg bg-slate-900 text-slate-300"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              {navItems.map((item) => {
+                const Icon = item.icon;
+                const active = activeView === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => handleOpenView(item.id)}
+                    className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl text-xs font-bold transition border ${
+                      active
+                        ? 'bg-indigo-600/25 text-white border-indigo-500/50'
+                        : 'text-slate-300 border-transparent hover:bg-slate-900'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Icon className="w-4 h-4" />
+                      <span>{item.label}</span>
+                    </span>
+                    {item.dot && <span className={`w-2 h-2 rounded-full ${item.dot}`} />}
+                    {item.badge != null && (
+                      <span className="px-1.5 py-0.5 rounded-full bg-slate-800 text-[10px] font-mono text-emerald-300">
+                        {item.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="mt-auto w-full flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl bg-rose-500/10 text-rose-300 text-xs font-bold border border-rose-500/30"
+              >
+                <LogOut className="w-3.5 h-3.5" /> Logout
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* MAIN CONTENT AREA */}
+        <div className="flex-1 min-w-0 w-full space-y-4 sm:space-y-6 lg:order-1">
       
       {/* HEADER BAR */}
       <header className="glass-card rounded-2xl p-4 sm:p-6 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 border border-indigo-500/20">
@@ -603,10 +724,18 @@ export default function App() {
           <button
             onClick={handleLogout}
             title={authUser ? `Logout (${authUser})` : 'Logout'}
-            className="px-3 py-1.5 sm:py-2 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 text-xs font-semibold rounded-xl border border-rose-500/30 flex items-center gap-1.5 transition"
+            className="hidden sm:inline-flex px-3 py-1.5 sm:py-2 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 text-xs font-semibold rounded-xl border border-rose-500/30 items-center gap-1.5 transition"
           >
             <LogOut className="w-3.5 h-3.5" />
             Logout
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setMobileNavOpen(true)}
+            className="lg:hidden px-3 py-1.5 bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 text-xs font-bold rounded-xl border border-indigo-500/40 inline-flex items-center gap-1.5"
+          >
+            <Menu className="w-4 h-4" /> Menu
           </button>
         </div>
       </header>
@@ -713,7 +842,8 @@ export default function App() {
         </div>
       </div>
 
-      {/* WHATSAPP QR CONNECT & BULK MESSAGE SENDER */}
+      {/* WHATSAPP CONNECTION VIEW (QR + SINGLE TEST MESSAGE) */}
+      {activeView === 'whatsapp' && (
       <div className="glass-card rounded-2xl p-4 sm:p-6 border border-emerald-500/30 space-y-5 bg-emerald-950/10">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-emerald-500/20 pb-3">
           <div className="flex items-center gap-2.5">
@@ -939,7 +1069,74 @@ export default function App() {
           </div>
         </div>
       </div>
+      )}
 
+      {/* SCRAPE DATA VIEW */}
+      {activeView === 'scrape' && (
+        <ScrapeDataView
+          socket={socket}
+          onSendGroupToBulk={(gid) => {
+            setBulkJumpGroupId(gid);
+            setActiveView('bulk');
+          }}
+        />
+      )}
+
+      {/* BULK MESSAGE VIEW */}
+      {activeView === 'bulk' && (
+        <BulkMessageView
+          waStatus={waStatus}
+          bulkProgress={bulkProgress}
+          initialGroupId={bulkJumpGroupId}
+          onGoToWhatsApp={() => setActiveView('whatsapp')}
+        />
+      )}
+
+      {/* DEDICATED LIVE ACTIVITY TERMINAL VIEW */}
+      {activeView === 'terminal' && (
+        <div className="glass-card rounded-2xl p-4 sm:p-6 border border-emerald-500/30 flex flex-col min-h-[520px]">
+          <div className="flex items-center justify-between border-b border-slate-800 pb-3 mb-3">
+            <div className="flex items-center gap-2">
+              <Terminal className="w-5 h-5 text-emerald-400" />
+              <div>
+                <h2 className="text-base font-bold text-slate-100">Live Activity Terminal</h2>
+                <p className="text-[11px] text-slate-400">Real-time logs for Scraper, WhatsApp QR, Bulk Sender &amp; Job Engine</p>
+              </div>
+            </div>
+            <span className="px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-mono text-emerald-300">
+              {logs.length} logs
+            </span>
+          </div>
+          <div className="flex-1 overflow-y-auto max-h-[65vh] font-mono text-xs space-y-1.5 bg-slate-950/70 rounded-xl p-3 border border-slate-800/80">
+            {logs.length === 0 ? (
+              <p className="text-slate-500 italic">No activity logs yet...</p>
+            ) : (
+              logs.map((log, index) => (
+                <div key={index} className="flex items-start gap-2 leading-relaxed break-all">
+                  <span className="text-slate-500 text-[10px] shrink-0">[{log.timestamp || 'LOG'}]</span>
+                  <span className={`px-1.5 rounded text-[9px] font-bold shrink-0 ${
+                    log.platform === 'WHATSAPP' ? 'bg-emerald-500/20 text-emerald-300' :
+                    log.platform === 'SCRAPER' ? 'bg-cyan-500/20 text-cyan-300' :
+                    log.platform === 'LINKEDIN' ? 'bg-blue-500/20 text-blue-300' :
+                    log.platform === 'NAUKRI' ? 'bg-indigo-500/20 text-indigo-300' :
+                    'bg-slate-800 text-slate-300'
+                  }`}>{log.platform || 'SYS'}</span>
+                  <span className={
+                    log.level === 'success' ? 'text-emerald-300' :
+                    log.level === 'error' ? 'text-rose-400' :
+                    log.level === 'warning' ? 'text-amber-300' :
+                    'text-slate-300'
+                  }>{log.message}</span>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* DASHBOARD CONTENT (Job Auto-Apply Scheduler + Engine + Jobs List) */}
+      {activeView === 'dashboard' && (
+      <>
       {/* AUTOMATED TIME & DAY SCHEDULER PANEL */}
       <div className="glass-card rounded-2xl p-4 sm:p-6 border border-purple-500/30 space-y-4 bg-purple-950/10">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-purple-500/20 pb-3">
@@ -1348,6 +1545,11 @@ export default function App() {
           </div>
         </div>
 
+      </div>
+      </>
+      )}
+
+      </div>
       </div>
 
       {/* SESSION LOGIN MODAL */}

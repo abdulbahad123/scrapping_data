@@ -1,0 +1,216 @@
+import { chromium } from 'playwright';
+
+function normalizePhone(raw) {
+  if (!raw) return '';
+  let digits = String(raw).replace(/\D/g, '');
+  if (digits.length === 11 && digits.startsWith('0')) {
+    digits = digits.slice(1);
+  }
+  if (digits.length === 10 && /^[6-9]/.test(digits)) {
+    return `91${digits}`;
+  }
+  if (digits.length === 12 && digits.startsWith('91')) {
+    return digits;
+  }
+  if (digits.length >= 10) return digits;
+  return '';
+}
+
+export class LeadScraperService {
+  constructor() {
+    this.running = false;
+    this.stopRequested = false;
+    this.state = {
+      running: false,
+      groupId: null,
+      groupName: '',
+      purpose: 'business_enquiry',
+      query: '',
+      location: '',
+      target: 0,
+      saved: 0,
+      skippedWithWebsite: 0,
+      skippedNoPhone: 0,
+      error: null,
+    };
+  }
+
+  getState() {
+    return { ...this.state };
+  }
+
+  stop() {
+    if (this.running) {
+      this.stopRequested = true;
+    }
+  }
+
+  async run({ group, roleOrCategory, location, target = 20, onlyNoWebsite = false, onContact, onProgress, onLog }) {
+    if (this.running) {
+      throw new Error('A scraping task is already running. Stop it or wait for completion.');
+    }
+
+    const cleanQuery = String(roleOrCategory || '').trim();
+    const cleanLocation = String(location || '').trim();
+    const maxTarget = Math.max(1, Math.min(300, Number(target) || 20));
+    const searchQuery =
+      group.purpose === 'job_hr'
+        ? `${cleanQuery} company HR contact in ${cleanLocation}`
+        : `${cleanQuery} in ${cleanLocation}`;
+
+    this.running = true;
+    this.stopRequested = false;
+    this.state = {
+      running: true,
+      groupId: group.id,
+      groupName: group.name,
+      purpose: group.purpose,
+      query: cleanQuery,
+      location: cleanLocation,
+      target: maxTarget,
+      saved: 0,
+      skippedWithWebsite: 0,
+      skippedNoPhone: 0,
+      error: null,
+    };
+    onProgress?.(this.getState());
+    await onLog?.(`Starting Google Maps scrape: "${searchQuery}" (target: ${maxTarget}${onlyNoWebsite ? ', no website only' : ''})`, 'info', 'SCRAPER');
+
+    let browser = null;
+    try {
+      browser = await chromium.launch({
+        headless: true,
+        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
+      });
+
+      const context = await browser.newContext({
+        viewport: { width: 1280, height: 900 },
+        locale: 'en-IN',
+        userAgent:
+          'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+      });
+      const page = await context.newPage();
+
+      const mapsUrl = `https://www.google.com/maps/search/${encodeURIComponent(searchQuery)}`;
+      await page.goto(mapsUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      await page.waitForTimeout(3500);
+
+      const feedSelector = 'div[role="feed"]';
+      const hasFeed = await page.waitForSelector(feedSelector, { timeout: 15000 }).catch(() => null);
+      if (!hasFeed) {
+        const msg = `No Google Maps results feed found for "${searchQuery}".`;
+        await onLog?.(msg, 'warning', 'SCRAPER');
+        this.state.error = msg;
+        return this.getState();
+      }
+
+      const seenUrls = new Set();
+      const seenPhones = new Set();
+      let staleScrolls = 0;
+
+      while (this.state.saved < maxTarget && staleScrolls < 10 && !this.stopRequested) {
+        const cards = await page.$$(`${feedSelector} a.hfpxzc`);
+        let foundNew = false;
+
+        for (const card of cards) {
+          if (this.state.saved >= maxTarget || this.stopRequested) break;
+          const href = await card.getAttribute('href').catch(() => null);
+          if (!href || seenUrls.has(href)) continue;
+          seenUrls.add(href);
+          foundNew = true;
+
+          try {
+            await card.scrollIntoViewIfNeeded();
+            await card.click();
+            await page.waitForTimeout(1400);
+
+            const name = await page.$eval('h1.DUwDvf', (el) => el.textContent.trim()).catch(() => '');
+            if (!name) continue;
+
+            const website = await page
+              .$eval('a[data-item-id="authority"]', (el) => el.getAttribute('href') || el.textContent.trim())
+              .catch(() => '');
+
+            if (onlyNoWebsite && website && website.trim() !== '') {
+              this.state.skippedWithWebsite++;
+              onProgress?.(this.getState());
+              continue;
+            }
+
+            const rawPhone = await page
+              .$eval('button[data-item-id^="phone:tel:"]', (el) => el.getAttribute('data-item-id') || el.textContent)
+              .catch(() => '');
+            const phone = normalizePhone(rawPhone.replace(/^phone:tel:/i, ''));
+
+            if (!phone || seenPhones.has(phone)) {
+              this.state.skippedNoPhone++;
+              onProgress?.(this.getState());
+              continue;
+            }
+
+            const address = await page
+              .$eval('button[data-item-id="address"]', (el) => el.textContent.trim())
+              .catch(() => '');
+
+            seenPhones.add(phone);
+            const record = {
+              group_id: group.id,
+              name,
+              phone,
+              category: cleanQuery,
+              location: cleanLocation,
+              address,
+              website: website || '',
+              maps_url: href,
+            };
+
+            const savedRecord = await onContact?.(record);
+            if (savedRecord) {
+              this.state.saved++;
+              await onLog?.(`[${this.state.saved}/${maxTarget}] +${phone} | ${name}`, 'success', 'SCRAPER');
+            }
+            onProgress?.(this.getState());
+          } catch {
+            // Skip individual card error and keep scraping
+          }
+        }
+
+        const endMarker = await page.$('span.HlvSq').catch(() => null);
+        if (endMarker) {
+          await onLog?.('Reached end of Google Maps results.', 'info', 'SCRAPER');
+          break;
+        }
+
+        staleScrolls = foundNew ? 0 : staleScrolls + 1;
+        await page.evaluate((sel) => {
+          const el = document.querySelector(sel);
+          if (el) el.scrollBy(0, 1800);
+        }, feedSelector);
+        await page.waitForTimeout(1800);
+      }
+
+      if (this.stopRequested) {
+        await onLog?.(`Scrape stopped by user. Saved ${this.state.saved} contact(s) into "${group.name}".`, 'warning', 'SCRAPER');
+      } else {
+        await onLog?.(`Scrape finished! Saved ${this.state.saved} contact(s) into "${group.name}".`, 'success', 'SCRAPER');
+      }
+      return this.getState();
+    } catch (err) {
+      const hint = String(err.message || '').includes('Executable doesn')
+        ? 'Playwright Chromium is not installed on this server. You can import a CSV/list directly into the group or run scraper locally and upload.'
+        : err.message;
+      this.state.error = hint;
+      await onLog?.(`Scraper error: ${hint}`, 'error', 'SCRAPER');
+      return this.getState();
+    } finally {
+      if (browser) {
+        await browser.close().catch(() => {});
+      }
+      this.running = false;
+      this.state.running = false;
+      onProgress?.(this.getState());
+    }
+  }
+}
+
+export const leadScraperService = new LeadScraperService();

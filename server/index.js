@@ -18,7 +18,14 @@ import {
   addLog,
   getLogs,
   clearAllData,
-  cleanUnverifiedAppliedJobs
+  cleanUnverifiedAppliedJobs,
+  createScrapeGroup,
+  getScrapeGroups,
+  getScrapeGroupById,
+  deleteScrapeGroup,
+  saveScrapeContact,
+  getScrapeContacts,
+  deleteScrapeContact
 } from './db/database.js';
 
 import { NaukriEngine } from './engines/naukriEngine.js';
@@ -27,6 +34,7 @@ import { IndeedEngine } from './engines/indeedEngine.js';
 import { SessionManager } from './services/sessionManager.js';
 import { SchedulerService } from './services/schedulerService.js';
 import { whatsappService } from './services/whatsappService.js';
+import { leadScraperService } from './services/leadScraperService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -146,6 +154,21 @@ const upload = multer({
     destination: (req, file, cb) => cb(null, resumesDir),
     filename: (req, file, cb) => cb(null, `resume_${Date.now()}_${file.originalname}`)
   })
+});
+
+// Custom PDF attachments for WhatsApp Bulk Messages
+const waDocsDir = path.join(__dirname, '../user_data/wa_docs');
+if (!fs.existsSync(waDocsDir)) fs.mkdirSync(waDocsDir, { recursive: true });
+
+const uploadWaPdf = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, waDocsDir),
+    filename: (req, file, cb) => {
+      const safe = String(file.originalname || 'attachment.pdf').replace(/[^a-zA-Z0-9._-]/g, '_');
+      cb(null, `${Date.now()}_${safe}`);
+    }
+  }),
+  limits: { fileSize: 15 * 1024 * 1024 },
 });
 
 // Engine Execution State
@@ -468,6 +491,197 @@ app.post('/api/whatsapp/bulk-stop', (req, res) => {
   res.json({ success: true });
 });
 
+app.post('/api/whatsapp/upload-pdf', uploadWaPdf.single('pdf'), async (req, res) => {
+  if (!req.file) {
+    return res.status(400).json({ error: 'Please select a PDF file to upload.' });
+  }
+  await emitLog(`Uploaded WhatsApp PDF attachment: ${req.file.originalname}`, 'success', 'WHATSAPP');
+  res.json({
+    success: true,
+    filename: req.file.filename,
+    originalName: req.file.originalname,
+    size: req.file.size,
+  });
+});
+
+app.get('/api/whatsapp/pdfs', (req, res) => {
+  try {
+    const files = fs.readdirSync(waDocsDir)
+      .filter((f) => f.toLowerCase().endsWith('.pdf'))
+      .map((f) => {
+        const stat = fs.statSync(path.join(waDocsDir, f));
+        return { filename: f, originalName: f.replace(/^\d+_/, ''), size: stat.size, mtime: stat.mtimeMs };
+      })
+      .sort((a, b) => b.mtime - a.mtime);
+    res.json(files);
+  } catch {
+    res.json([]);
+  }
+});
+
+// ==========================================
+// Scrape Groups, Contacts & Google Scraper API
+// ==========================================
+
+app.get('/api/scraper/groups', async (req, res) => {
+  const groups = await getScrapeGroups();
+  res.json(groups);
+});
+
+app.post('/api/scraper/groups', async (req, res) => {
+  const { name, purpose = 'business_enquiry', queryText = '', location = '', onlyNoWebsite = false } = req.body || {};
+  if (!String(name || '').trim()) {
+    return res.status(400).json({ error: 'Group name is required.' });
+  }
+  const group = await createScrapeGroup({ name, purpose, queryText, location, onlyNoWebsite });
+  await emitLog(`Created contact group: "${group.name}"`, 'info', 'SCRAPER');
+  res.json(group);
+});
+
+app.delete('/api/scraper/groups/:id', async (req, res) => {
+  await deleteScrapeGroup(Number(req.params.id));
+  res.json({ success: true });
+});
+
+app.get('/api/scraper/groups/:id/contacts', async (req, res) => {
+  const contacts = await getScrapeContacts(Number(req.params.id));
+  res.json(contacts);
+});
+
+app.delete('/api/scraper/contacts/:contactId', async (req, res) => {
+  await deleteScrapeContact(Number(req.params.contactId));
+  res.json({ success: true });
+});
+
+app.post('/api/scraper/groups/:id/import', async (req, res) => {
+  const groupId = Number(req.params.id);
+  const group = await getScrapeGroupById(groupId);
+  if (!group) return res.status(404).json({ error: 'Group not found.' });
+
+  const { raw = '' } = req.body || {};
+  const lines = String(raw).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  let imported = 0;
+
+  for (const line of lines) {
+    // Support either "phone" or "name,phone,category,location"
+    const parts = line.split(',').map((p) => p.replace(/^"|"$/g, '').trim());
+    let name = '';
+    let phone = '';
+    let category = group.query_text || '';
+    let location = group.location || '';
+
+    if (parts.length === 1) {
+      phone = parts[0];
+    } else if (/^\+?\d[\d\s-]{7,}$/.test(parts[0])) {
+      phone = parts[0];
+      name = parts[1] || '';
+      category = parts[2] || category;
+      location = parts[3] || location;
+    } else {
+      name = parts[0] || '';
+      phone = parts[1] || '';
+      category = parts[2] || category;
+      location = parts[3] || location;
+    }
+
+    const saved = await saveScrapeContact({
+      group_id: groupId,
+      name,
+      phone,
+      category,
+      location,
+      address: '',
+      website: '',
+      maps_url: '',
+    });
+    if (saved) imported++;
+  }
+
+  await emitLog(`Imported ${imported} contact(s) into group "${group.name}".`, 'success', 'SCRAPER');
+  res.json({ success: true, imported });
+});
+
+app.get('/api/scraper/groups/:id/csv', async (req, res) => {
+  const groupId = Number(req.params.id);
+  const group = await getScrapeGroupById(groupId);
+  if (!group) return res.status(404).json({ error: 'Group not found.' });
+
+  const contacts = await getScrapeContacts(groupId);
+  const esc = (v) => `"${String(v ?? '').replace(/\r?\n/g, ' ').replace(/"/g, '""')}"`;
+  const rows = [
+    'name,phone,category,location,address,website,maps_url',
+    ...contacts.map((c) => [esc(c.name), esc(c.phone), esc(c.category), esc(c.location), esc(c.address), esc(c.website), esc(c.maps_url)].join(',')),
+  ];
+  const fileSafe = String(group.name || 'leads').replace(/[^a-zA-Z0-9_-]+/g, '_');
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${fileSafe}.csv"`);
+  res.send(rows.join('\n'));
+});
+
+app.get('/api/scraper/status', (req, res) => {
+  res.json(leadScraperService.getState());
+});
+
+app.post('/api/scraper/stop', (req, res) => {
+  leadScraperService.stop();
+  res.json({ success: true });
+});
+
+app.post('/api/scraper/start', async (req, res) => {
+  if (leadScraperService.running) {
+    return res.status(400).json({ error: 'A scraping job is already running.' });
+  }
+  const {
+    groupName,
+    groupId,
+    purpose = 'business_enquiry',
+    roleOrCategory = '',
+    location = '',
+    target = 20,
+    onlyNoWebsite = false,
+  } = req.body || {};
+
+  if (!String(roleOrCategory).trim() || !String(location).trim()) {
+    return res.status(400).json({ error: 'Role/Category and Location are required.' });
+  }
+
+  let group = null;
+  if (groupId) {
+    group = await getScrapeGroupById(Number(groupId));
+  }
+  if (!group) {
+    const defaultName =
+      String(groupName || '').trim() ||
+      `${roleOrCategory.trim()} - ${location.trim()}${onlyNoWebsite ? ' (No Website)' : ''}`;
+    group = await createScrapeGroup({
+      name: defaultName,
+      purpose,
+      queryText: roleOrCategory.trim(),
+      location: location.trim(),
+      onlyNoWebsite: Boolean(onlyNoWebsite),
+    });
+  }
+
+  res.json({ success: true, group });
+
+  leadScraperService.run({
+    group,
+    roleOrCategory,
+    location,
+    target: Number(target) || 20,
+    onlyNoWebsite: Boolean(onlyNoWebsite),
+    onContact: async (record) => {
+      const saved = await saveScrapeContact(record);
+      if (saved) io.emit('scraper_contact', saved);
+      return saved;
+    },
+    onProgress: (state) => {
+      io.emit('scraper_progress', state);
+    },
+    onLog: (msg, lvl, plat) => emitLog(msg, lvl, plat),
+  });
+});
+
 app.post('/api/whatsapp/bulk', async (req, res) => {
   if (bulkState.running) {
     return res.status(400).json({ error: 'A bulk WhatsApp campaign is already running.' });
@@ -478,22 +692,51 @@ app.post('/api/whatsapp/bulk', async (req, res) => {
 
   const {
     numbers = [],
+    recipients = null,
     text = '',
     attachResume = false,
+    customPdfFilename = '',
     delaySeconds = null,
     minDelaySeconds = 15,
     maxDelaySeconds = 45,
   } = req.body || {};
-  const list = (Array.isArray(numbers) ? numbers : String(numbers).split(/[\n,;]+/))
-    .map((n) => String(n).trim())
-    .filter(Boolean);
+
+  let list = [];
+  if (Array.isArray(recipients) && recipients.length > 0) {
+    list = recipients
+      .map((r) => ({
+        phone: String(r.phone || '').trim(),
+        name: String(r.name || '').trim(),
+        category: String(r.category || '').trim(),
+        location: String(r.location || '').trim(),
+        website: String(r.website || '').trim(),
+      }))
+      .filter((r) => r.phone);
+  } else {
+    list = (Array.isArray(numbers) ? numbers : String(numbers).split(/[\n,;]+/))
+      .map((n) => String(n).trim())
+      .filter(Boolean)
+      .map((phone) => ({ phone, name: '', category: '', location: '', website: '' }));
+  }
 
   if (list.length === 0 || !String(text).trim()) {
     return res.status(400).json({ error: 'Please provide at least one phone number and a message.' });
   }
 
   const settings = await getSettings();
-  const resumePath = attachResume ? settings.resumePath : null;
+  let resumePath = null;
+  let resumeName = null;
+  if (customPdfFilename) {
+    const safeFile = path.basename(String(customPdfFilename));
+    const candidate = path.join(waDocsDir, safeFile);
+    if (fs.existsSync(candidate)) {
+      resumePath = candidate;
+      resumeName = safeFile.replace(/^\d+_/, '');
+    }
+  } else if (attachResume && settings.resumePath) {
+    resumePath = settings.resumePath;
+  }
+
   const fallbackDelay = delaySeconds !== null && delaySeconds !== undefined ? Number(delaySeconds) : null;
   const minDelaySec = Math.max(1, Number(minDelaySeconds ?? fallbackDelay ?? 15));
   const maxDelaySec = Math.max(minDelaySec, Number(maxDelaySeconds ?? fallbackDelay ?? 45));
@@ -519,15 +762,22 @@ app.post('/api/whatsapp/bulk', async (req, res) => {
         await emitLog('Bulk WhatsApp campaign stopped by user.', 'warning', 'WHATSAPP');
         break;
       }
-      const phone = list[i];
+      const item = list[i];
+      const phone = item.phone;
+      const personalized = String(text)
+        .replace(/\{\{\s*name\s*\}\}/gi, item.name || 'there')
+        .replace(/\{\{\s*phone\s*\}\}/gi, phone)
+        .replace(/\{\{\s*category\s*\}\}/gi, item.category || '')
+        .replace(/\{\{\s*location\s*\}\}/gi, item.location || '')
+        .replace(/\{\{\s*website\s*\}\}/gi, item.website || '');
       try {
-        await whatsappService.sendDirectMessage({ phoneNumber: phone, text, resumePath });
+        await whatsappService.sendDirectMessage({ phoneNumber: phone, text: personalized, resumePath, resumeName });
         bulkState.sent++;
-        bulkState.results.push({ phone, status: 'sent' });
-        await emitLog(`[${i + 1}/${list.length}] WhatsApp sent to ${phone}`, 'success', 'WHATSAPP');
+        bulkState.results.push({ phone, name: item.name, status: 'sent' });
+        await emitLog(`[${i + 1}/${list.length}] WhatsApp sent to ${phone}${item.name ? ` (${item.name})` : ''}`, 'success', 'WHATSAPP');
       } catch (err) {
         bulkState.failed++;
-        bulkState.results.push({ phone, status: 'failed', error: err.message });
+        bulkState.results.push({ phone, name: item.name, status: 'failed', error: err.message });
         await emitLog(`[${i + 1}/${list.length}] WhatsApp failed for ${phone}: ${err.message}`, 'error', 'WHATSAPP');
       }
       if (i < list.length - 1 && !bulkState.stopRequested) {

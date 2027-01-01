@@ -66,6 +66,37 @@ async function initDb(db) {
     );
   `);
 
+  // Scrape Groups table (for Job HR & Business/Freelancing Enquiry lists)
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS scrape_groups (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      purpose TEXT DEFAULT 'business_enquiry',
+      query_text TEXT,
+      location TEXT,
+      only_no_website INTEGER DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+
+  // Scraped Contacts table
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS scrape_contacts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      name TEXT,
+      phone TEXT NOT NULL,
+      category TEXT,
+      location TEXT,
+      address TEXT,
+      website TEXT,
+      maps_url TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(group_id, phone),
+      FOREIGN KEY (group_id) REFERENCES scrape_groups(id) ON DELETE CASCADE
+    );
+  `);
+
   // Default settings tailored for Abdul Bahad
   const defaultSettings = {
     jobRole: 'Full Stack Developer',
@@ -257,5 +288,78 @@ export async function cleanUnverifiedAppliedJobs() {
   await db.run(
     `UPDATE jobs SET status = 'discovered' WHERE status = 'applied' AND (failure_reason IS NOT NULL OR bot_replied = 0 OR bot_qa IS NULL)`
   );
+  return true;
+}
+
+// ==========================================
+// Scrape Groups & Contacts Helpers
+// ==========================================
+
+export async function createScrapeGroup({ name, purpose = 'business_enquiry', queryText = '', location = '', onlyNoWebsite = false }) {
+  const db = await getDb();
+  const cleanName = String(name || '').trim() || `Group ${new Date().toLocaleDateString()}`;
+  const res = await db.run(
+    `INSERT INTO scrape_groups (name, purpose, query_text, location, only_no_website)
+     VALUES (?, ?, ?, ?, ?)`,
+    [cleanName, purpose, queryText, location, onlyNoWebsite ? 1 : 0]
+  );
+  return await db.get(`SELECT * FROM scrape_groups WHERE id = ?`, [res.lastID]);
+}
+
+export async function getScrapeGroups() {
+  const db = await getDb();
+  return await db.all(`
+    SELECT g.*,
+      (SELECT COUNT(*) FROM scrape_contacts c WHERE c.group_id = g.id) AS contact_count
+    FROM scrape_groups g
+    ORDER BY g.id DESC
+  `);
+}
+
+export async function getScrapeGroupById(id) {
+  const db = await getDb();
+  return await db.get(`SELECT * FROM scrape_groups WHERE id = ?`, [id]);
+}
+
+export async function deleteScrapeGroup(id) {
+  const db = await getDb();
+  await db.run(`DELETE FROM scrape_contacts WHERE group_id = ?`, [id]);
+  await db.run(`DELETE FROM scrape_groups WHERE id = ?`, [id]);
+  return true;
+}
+
+export async function saveScrapeContact(contact) {
+  const db = await getDb();
+  const phone = String(contact.phone || '').replace(/\D/g, '');
+  if (!phone || !contact.group_id) return null;
+  try {
+    const res = await db.run(
+      `INSERT OR IGNORE INTO scrape_contacts (group_id, name, phone, category, location, address, website, maps_url)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        contact.group_id,
+        contact.name || '',
+        phone,
+        contact.category || '',
+        contact.location || '',
+        contact.address || '',
+        contact.website || '',
+        contact.maps_url || '',
+      ]
+    );
+    return res.changes > 0 ? await db.get(`SELECT * FROM scrape_contacts WHERE id = ?`, [res.lastID]) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getScrapeContacts(groupId) {
+  const db = await getDb();
+  return await db.all(`SELECT * FROM scrape_contacts WHERE group_id = ? ORDER BY id DESC`, [groupId]);
+}
+
+export async function deleteScrapeContact(contactId) {
+  const db = await getDb();
+  await db.run(`DELETE FROM scrape_contacts WHERE id = ?`, [contactId]);
   return true;
 }
