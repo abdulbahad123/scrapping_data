@@ -45,6 +45,106 @@ export class LeadScraperService {
     }
   }
 
+  async scrapeViaOverpass({ group, cleanQuery, cleanLocation, maxTarget, onlyNoWebsite, onContact, onProgress, onLog }) {
+    await onLog?.(`Switching to lightweight zero-RAM map directory fallback (OpenStreetMap) for "${cleanQuery}" in "${cleanLocation}"...`, 'info', 'SCRAPER');
+
+    // 1. Geocode location via Nominatim
+    const geoRes = await fetch(
+      `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(cleanLocation)}`,
+      { headers: { 'User-Agent': 'JobAutomaticLeadFinder/1.0' } }
+    );
+    const geoList = await geoRes.json().catch(() => []);
+    if (!Array.isArray(geoList) || geoList.length === 0) {
+      throw new Error(`Could not locate "${cleanLocation}" via fallback directory.`);
+    }
+    const bbox = geoList[0].boundingbox; // [south, north, west, east]
+    if (!bbox || bbox.length !== 4) {
+      throw new Error(`Invalid bounding box for "${cleanLocation}".`);
+    }
+    const [south, north, west, east] = bbox;
+    const kw = cleanQuery.toLowerCase().replace(/["'\\]/g, '').trim();
+
+    // Map common categories to OSM tags for best recall
+    const tagClauses = [];
+    if (kw.includes('gym') || kw.includes('fitness')) {
+      tagClauses.push(`nwr["leisure"="fitness_centre"](${south},${west},${north},${east});`);
+      tagClauses.push(`nwr["sport"="fitness"](${south},${west},${north},${east});`);
+    } else if (kw.includes('restaur') || kw.includes('cafe') || kw.includes('food')) {
+      tagClauses.push(`nwr["amenity"~"restaurant|cafe|fast_food"](${south},${west},${north},${east});`);
+    } else if (kw.includes('salon') || kw.includes('beauty') || kw.includes('spa')) {
+      tagClauses.push(`nwr["shop"~"beauty|hairdresser"](${south},${west},${north},${east});`);
+      tagClauses.push(`nwr["amenity"="spa"](${south},${west},${north},${east});`);
+    } else if (kw.includes('clinic') || kw.includes('doctor') || kw.includes('hospital') || kw.includes('dental')) {
+      tagClauses.push(`nwr["amenity"~"clinic|doctors|hospital|dentist"](${south},${west},${north},${east});`);
+    } else if (kw.includes('software') || kw.includes('developer') || kw.includes('it') || kw.includes('tech')) {
+      tagClauses.push(`nwr["office"~"it|company|consulting"](${south},${west},${north},${east});`);
+    } else {
+      tagClauses.push(`nwr["name"~"${kw}",i](${south},${west},${north},${east});`);
+      tagClauses.push(`nwr["amenity"~"${kw}",i](${south},${west},${north},${east});`);
+      tagClauses.push(`nwr["shop"~"${kw}",i](${south},${west},${north},${east});`);
+    }
+
+    const overpassQuery = `[out:json][timeout:25];(${tagClauses.join('')});out center tags 250;`;
+    const ovRes = await fetch('https://overpass-api.de/api/interpreter', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'JobAutomaticLeadFinder/1.0' },
+      body: `data=${encodeURIComponent(overpassQuery)}`,
+    });
+    if (!ovRes.ok) {
+      throw new Error(`Fallback directory returned HTTP ${ovRes.status}.`);
+    }
+    const data = await ovRes.json().catch(() => ({ elements: [] }));
+    const elements = Array.isArray(data.elements) ? data.elements : [];
+
+    const seenPhones = new Set();
+    for (const el of elements) {
+      if (this.state.saved >= maxTarget || this.stopRequested) break;
+      const tags = el.tags || {};
+      const name = (tags.name || '').trim();
+      if (!name) continue;
+
+      const website = (tags.website || tags['contact:website'] || tags.url || '').trim();
+      if (onlyNoWebsite && website) {
+        this.state.skippedWithWebsite++;
+        onProgress?.(this.getState());
+        continue;
+      }
+
+      const rawPhone = tags.phone || tags['contact:phone'] || tags['contact:mobile'] || tags.mobile || '';
+      const firstPhone = String(rawPhone).split(/[;,/]/)[0];
+      const phone = normalizePhone(firstPhone);
+      if (!phone || seenPhones.has(phone)) {
+        this.state.skippedNoPhone++;
+        onProgress?.(this.getState());
+        continue;
+      }
+
+      seenPhones.add(phone);
+      const lat = el.lat || el.center?.lat || '';
+      const lon = el.lon || el.center?.lon || '';
+      const address = [tags['addr:street'], tags['addr:suburb'], tags['addr:city'] || cleanLocation].filter(Boolean).join(', ');
+      const record = {
+        group_id: group.id,
+        name,
+        phone,
+        category: cleanQuery,
+        location: cleanLocation,
+        address,
+        website,
+        maps_url: lat && lon ? `https://www.google.com/maps/search/?api=1&query=${lat},${lon}` : '',
+      };
+      const savedRecord = await onContact?.(record);
+      if (savedRecord) {
+        this.state.saved++;
+        await onLog?.(`[${this.state.saved}/${maxTarget}] +${phone} | ${name} (OSM)`, 'success', 'SCRAPER');
+      }
+      onProgress?.(this.getState());
+    }
+
+    await onLog?.(`Fallback directory finished! Saved ${this.state.saved} contact(s) into "${group.name}".`, this.state.saved > 0 ? 'success' : 'warning', 'SCRAPER');
+    return this.getState();
+  }
+
   async run({ group, roleOrCategory, location, target = 20, onlyNoWebsite = false, onContact, onProgress, onLog }) {
     if (this.running) {
       throw new Error('A scraping task is already running. Stop it or wait for completion.');
@@ -249,11 +349,31 @@ export class LeadScraperService {
       }
       return this.getState();
     } catch (err) {
-      const hint = String(err.message || '').includes('Executable doesn')
-        ? 'Playwright Chromium is not installed on this server. You can import a CSV/list directly into the group or run scraper locally and upload.'
-        : err.message;
-      this.state.error = hint;
-      await onLog?.(`Scraper error: ${hint}`, 'error', 'SCRAPER');
+      const msg = String(err.message || '');
+      if (msg.includes('Page crashed') || msg.includes('Target closed') || msg.includes('Executable doesn') || msg.includes('out of memory')) {
+        if (browser) {
+          await browser.close().catch(() => {});
+          browser = null;
+        }
+        try {
+          return await this.scrapeViaOverpass({
+            group,
+            cleanQuery,
+            cleanLocation,
+            maxTarget,
+            onlyNoWebsite,
+            onContact,
+            onProgress,
+            onLog,
+          });
+        } catch (fallbackErr) {
+          this.state.error = `Playwright crashed (low server RAM) and fallback failed: ${fallbackErr.message}`;
+          await onLog?.(this.state.error, 'error', 'SCRAPER');
+          return this.getState();
+        }
+      }
+      this.state.error = msg;
+      await onLog?.(`Scraper error: ${msg}`, 'error', 'SCRAPER');
       return this.getState();
     } finally {
       if (browser) {
