@@ -307,13 +307,37 @@ app.get('/api/whatsapp/status', (req, res) => {
   res.json(whatsappService.getStatus());
 });
 
+app.get('/api/whatsapp/qrcode', async (req, res) => {
+  try {
+    const forceFresh = req.query.fresh === '1' || req.query.fresh === 'true';
+    await whatsappService.connect({ forceFresh });
+    const status = await whatsappService.waitForQrOrOpen(12000);
+    if (status.status === 'open') {
+      return res.json({ status: 'open', message: 'Already connected.', user: status.user });
+    }
+    if (status.status === 'qr' && status.qrDataUrl) {
+      return res.json({ status: 'qr', qrDataUrl: status.qrDataUrl, qrTs: status.qrTs });
+    }
+    return res.json({
+      status: status.status,
+      qrDataUrl: null,
+      lastError: status.lastError || 'QR is still initializing. Please wait a few seconds and retry.',
+    });
+  } catch (err) {
+    res.status(500).json({ status: 'error', lastError: err.message });
+  }
+});
+
 app.post('/api/whatsapp/connect', async (req, res) => {
   try {
-    const status = await whatsappService.connect();
+    const forceFresh = Boolean(req.body?.forceFresh);
+    await whatsappService.connect({ forceFresh });
     await emitLog('WhatsApp QR connection initiated.', 'info', 'WHATSAPP');
+    const status = await whatsappService.waitForQrOrOpen(12000);
     res.json(status);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    await emitLog(`WhatsApp connect failed: ${err.message}`, 'error', 'WHATSAPP');
+    res.status(500).json({ status: 'disconnected', qrDataUrl: null, lastError: err.message });
   }
 });
 

@@ -17,37 +17,105 @@ const __dirname = path.dirname(__filename);
 const SESSION_DIR = path.join(__dirname, '../../user_data/whatsapp_session');
 const logger = pino({ level: 'silent' });
 
+let cachedWaWebVersion = null;
+let cachedWaWebVersionTs = 0;
+
 class WhatsAppService {
   constructor() {
     this.defaultPhone = '9360157880';
     this.sock = null;
     this.status = 'disconnected'; // disconnected | booting | qr | open
     this.qrDataUrl = null;
+    this.qrTs = 0;
     this.user = null;
     this.lastError = null;
     this._connecting = false;
+    this._reconnectCount = 0;
+    this._reconnecting = false;
   }
 
   getSessionPath() {
     if (!fs.existsSync(SESSION_DIR)) {
       fs.mkdirSync(SESSION_DIR, { recursive: true });
     }
+    fs.accessSync(SESSION_DIR, fs.constants.W_OK);
     return SESSION_DIR;
+  }
+
+  async resolveWaVersion(forceRefresh = false) {
+    const now = Date.now();
+    if (!forceRefresh && cachedWaWebVersion && now - cachedWaWebVersionTs < 15 * 60 * 1000) {
+      return cachedWaWebVersion;
+    }
+
+    if (typeof fetchLatestWaWebVersion === 'function') {
+      try {
+        const webInfo = await fetchLatestWaWebVersion();
+        if (webInfo?.version?.length) {
+          cachedWaWebVersion = webInfo.version;
+          cachedWaWebVersionTs = now;
+          return cachedWaWebVersion;
+        }
+      } catch (err) {
+        this.lastError = `WA Web version fetch warning: ${err.message}`;
+      }
+    }
+
+    try {
+      const latest = await fetchLatestBaileysVersion();
+      if (latest?.version?.length) {
+        return latest.version;
+      }
+    } catch {}
+
+    return [2, 3000, 1056658690];
   }
 
   getStatus() {
     return {
       status: this.status,
       qrDataUrl: this.qrDataUrl,
+      qrTs: this.qrTs,
       user: this.user,
       lastError: this.lastError,
+      reconnectCount: this._reconnectCount,
     };
   }
 
-  async connect() {
-    if (this._connecting || this.status === 'open') {
+  async waitForQrOrOpen(timeoutMs = 12000) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (this.status === 'open' || (this.status === 'qr' && this.qrDataUrl)) {
+        return this.getStatus();
+      }
+      await new Promise((r) => setTimeout(r, 800));
+    }
+    return this.getStatus();
+  }
+
+  async connect({ forceFresh = false } = {}) {
+    if (this.status === 'open' && !forceFresh) {
       return this.getStatus();
     }
+    if (this._connecting && !forceFresh) {
+      return this.getStatus();
+    }
+
+    if (forceFresh) {
+      try {
+        if (this.sock) {
+          this.sock.ev.removeAllListeners();
+          this.sock.end?.();
+        }
+      } catch {}
+      this.sock = null;
+      this.qrDataUrl = null;
+      this.qrTs = 0;
+      this.user = null;
+      this._reconnectCount = 0;
+      this.clearSessionFiles();
+    }
+
     this._connecting = true;
     this.status = 'booting';
     this.lastError = null;
@@ -55,19 +123,7 @@ class WhatsAppService {
     try {
       const sessionPath = this.getSessionPath();
       const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
-      let version;
-      try {
-        const webInfo = await fetchLatestWaWebVersion();
-        version = webInfo?.version;
-      } catch {}
-      if (!version) {
-        try {
-          const latest = await fetchLatestBaileysVersion();
-          version = latest.version;
-        } catch {
-          version = [2, 3000, 1060696341];
-        }
-      }
+      const version = await this.resolveWaVersion(forceFresh);
 
       const sock = makeWASocket({
         version,
@@ -92,37 +148,66 @@ class WhatsAppService {
 
         if (qr) {
           this.status = 'qr';
+          this.qrTs = Date.now();
+          this.lastError = null;
+          this._connecting = false;
           try {
             this.qrDataUrl = await QRCode.toDataURL(qr, { width: 280, margin: 2 });
           } catch (e) {
-            this.lastError = e.message;
+            this.lastError = `QR render error: ${e.message}`;
           }
         }
 
         if (connection === 'open') {
           this.status = 'open';
           this.qrDataUrl = null;
+          this.qrTs = 0;
           this.lastError = null;
           this._connecting = false;
+          this._reconnectCount = 0;
           this.user = sock.user || null;
         }
 
         if (connection === 'close') {
           this._connecting = false;
-          const statusCode = lastDisconnect?.error?.output?.statusCode;
-          const loggedOut = statusCode === DisconnectReason.loggedOut;
+          const code =
+            lastDisconnect?.error?.output?.statusCode ||
+            lastDisconnect?.error?.status ||
+            0;
+          const msg = lastDisconnect?.error?.message || 'Connection closed';
+          const isLoggedOut =
+            code === DisconnectReason.loggedOut ||
+            (code === 401 && msg.toLowerCase().includes('logged out'));
+
           this.status = 'disconnected';
           this.qrDataUrl = null;
           this.user = null;
 
-          if (loggedOut) {
+          if (isLoggedOut) {
             this.lastError = 'Logged out from WhatsApp. Please scan QR again.';
             this.clearSessionFiles();
+            this._reconnectCount = 0;
+          } else if ([405, 408, 428, 500, 503, 515, 0].includes(code)) {
+            if (code === 405) {
+              cachedWaWebVersion = null;
+              cachedWaWebVersionTs = 0;
+            }
+            const nextCount = this._reconnectCount + 1;
+            const maxRetries = code === 405 ? 3 : 8;
+            this._reconnectCount = nextCount;
+            this.lastError = `Connection closed (${code}): ${msg}`;
+
+            if (nextCount <= maxRetries && !this._reconnecting) {
+              this._reconnecting = true;
+              setTimeout(() => {
+                this._reconnecting = false;
+                if (this.status === 'disconnected') {
+                  this.connect().catch(() => {});
+                }
+              }, 4000);
+            }
           } else {
-            this.lastError = lastDisconnect?.error?.message || 'Connection closed';
-            setTimeout(() => {
-              if (this.status === 'disconnected') this.connect().catch(() => {});
-            }, 3000);
+            this.lastError = `WhatsApp disconnected (code ${code}): ${msg}`;
           }
         }
       });

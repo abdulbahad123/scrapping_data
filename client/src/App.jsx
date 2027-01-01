@@ -104,12 +104,20 @@ export default function App() {
   const [bulkMaxDelay, setBulkMaxDelay] = useState(45);
   const [bulkProgress, setBulkProgress] = useState({ running: false, total: 0, sent: 0, failed: 0, nextDelaySeconds: null });
   const [waNotice, setWaNotice] = useState(null);
+  const [waConnecting, setWaConnecting] = useState(false);
 
   const fetchWaStatus = async () => {
     try {
       const r = await fetch('/api/whatsapp/status');
-      if (r.ok) setWaStatus(await r.json());
-    } catch {}
+      const d = await r.json().catch(() => null);
+      if (r.ok && d) {
+        setWaStatus(d);
+      } else if (d?.lastError || d?.error) {
+        setWaStatus((prev) => ({ ...prev, lastError: d.lastError || d.error }));
+      }
+    } catch (err) {
+      setWaStatus((prev) => ({ ...prev, lastError: `Status check failed: ${err.message}` }));
+    }
   };
 
   useEffect(() => {
@@ -127,18 +135,52 @@ export default function App() {
     return () => clearInterval(timer);
   }, [waStatus.status]);
 
-  const handleWaConnect = async () => {
+  const handleWaConnect = async (forceFresh = false) => {
     setWaNotice(null);
-    const r = await fetch('/api/whatsapp/connect', { method: 'POST' });
-    const d = await r.json();
-    setWaStatus(d);
+    setWaConnecting(true);
+    setWaStatus((prev) => ({ ...prev, status: 'booting', lastError: null }));
+    try {
+      const r = await fetch('/api/whatsapp/connect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ forceFresh }),
+      });
+      const text = await r.text();
+      let d = null;
+      try {
+        d = JSON.parse(text);
+      } catch {
+        throw new Error(`Server returned non-JSON (${r.status}). Restart the Node.js app in cPanel and check stderr.log.`);
+      }
+      if (!r.ok) {
+        const msg = d?.lastError || d?.error || `Failed to connect (HTTP ${r.status})`;
+        setWaStatus((prev) => ({ ...prev, status: 'disconnected', lastError: msg }));
+        setWaNotice({ type: 'error', text: msg });
+        return;
+      }
+      setWaStatus(d);
+      if (d.status === 'qr' && d.qrDataUrl) {
+        setWaNotice({ type: 'success', text: 'QR ready! Open WhatsApp → Linked Devices → Scan QR.' });
+      } else if (d.status !== 'open' && d.lastError) {
+        setWaNotice({ type: 'error', text: d.lastError });
+      }
+    } catch (err) {
+      setWaStatus((prev) => ({ ...prev, status: 'disconnected', lastError: err.message }));
+      setWaNotice({ type: 'error', text: err.message });
+    } finally {
+      setWaConnecting(false);
+    }
   };
 
   const handleWaLogout = async () => {
     setWaNotice(null);
-    const r = await fetch('/api/whatsapp/logout', { method: 'POST' });
-    const d = await r.json();
-    setWaStatus(d);
+    try {
+      const r = await fetch('/api/whatsapp/logout', { method: 'POST' });
+      const d = await r.json();
+      setWaStatus(d);
+    } catch (err) {
+      setWaNotice({ type: 'error', text: `Disconnect failed: ${err.message}` });
+    }
   };
 
   const handleStartBulkWa = async () => {
@@ -518,13 +560,26 @@ export default function App() {
               {waStatus.status === 'open' ? 'CONNECTED' : waStatus.status.toUpperCase()}
             </span>
             {waStatus.status !== 'open' ? (
-              <button
-                type="button"
-                onClick={handleWaConnect}
-                className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center gap-1.5 transition"
-              >
-                <RefreshCw className="w-3.5 h-3.5" /> Connect / Show QR
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={waConnecting}
+                  onClick={() => handleWaConnect(false)}
+                  className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 transition"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${waConnecting ? 'animate-spin' : ''}`} />
+                  {waConnecting ? 'Generating QR...' : 'Connect / Show QR'}
+                </button>
+                <button
+                  type="button"
+                  disabled={waConnecting}
+                  onClick={() => handleWaConnect(true)}
+                  title="Clear stale session and generate a brand new QR"
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-slate-200 text-xs font-bold inline-flex items-center gap-1 transition border border-slate-700"
+                >
+                  Fresh QR
+                </button>
+              </div>
             ) : (
               <button
                 type="button"
