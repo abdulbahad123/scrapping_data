@@ -41,6 +41,7 @@ import {
 } from 'lucide-react';
 import ScrapeDataView from './components/ScrapeDataView';
 import BulkMessageView from './components/BulkMessageView';
+import AppliedJobsView from './components/AppliedJobsView';
 
 const socket = io();
 
@@ -546,6 +547,7 @@ export default function App() {
 
   const navItems = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, badge: null },
+    { id: 'jobs', label: 'Applied Jobs', icon: Briefcase, badge: stats.applied > 0 ? stats.applied : null },
     { id: 'whatsapp', label: 'WhatsApp Connection', icon: QrCode, dot: waStatus.status === 'open' ? 'bg-emerald-400' : 'bg-rose-400' },
     { id: 'scrape', label: 'Scrape Data', icon: Search, badge: null },
     { id: 'bulk', label: 'Bulk Message', icon: Send, badge: bulkProgress.running ? `${bulkProgress.sent}/${bulkProgress.total}` : null },
@@ -1069,6 +1071,15 @@ export default function App() {
           </div>
         </div>
       </div>
+      )}
+
+      {/* APPLIED JOBS VIEW */}
+      {activeView === 'jobs' && (
+        <AppliedJobsView
+          jobs={jobs}
+          defaultPhone={settings?.userProfile?.whatsappPhone || settings?.whatsappPhone || '9360157880'}
+          waStatus={waStatus}
+        />
       )}
 
       {/* SCRAPE DATA VIEW */}

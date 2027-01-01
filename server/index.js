@@ -334,6 +334,14 @@ async function runJobEngine() {
       }
 
       await emitLog('🎉 Completed all job search & application modules!', 'success');
+
+      // Send daily applied jobs summary to WhatsApp automatically if connected
+      try {
+        const targetPhone = userProfile.whatsappPhone || userProfile.phone || settings.whatsappPhone || '9360157880';
+        await sendAppliedSummaryToWhatsApp(targetPhone);
+      } catch (waErr) {
+        await emitLog(`WhatsApp daily summary skipped: ${waErr.message}`, 'warning', 'WHATSAPP');
+      }
     } catch (err) {
       await emitLog(`Engine error: ${err.message}`, 'error');
     } finally {
@@ -345,6 +353,51 @@ async function runJobEngine() {
 
   return true;
 }
+
+async function sendAppliedSummaryToWhatsApp(phoneNumber) {
+  if (whatsappService.status !== 'open') {
+    throw new Error('WhatsApp is not connected. Scan QR in WhatsApp Connection first.');
+  }
+  const allJobs = await getJobs(200);
+  const applied = allJobs.filter((j) => j.status === 'applied');
+  const todayStr = new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+  const lines = [
+    `*JobAutomatic Daily Applied Report (${todayStr})*`,
+    `Total Applied: ${applied.length}`,
+    '',
+  ];
+  if (applied.length === 0) {
+    lines.push('No applied jobs recorded yet.');
+  } else {
+    applied.slice(0, 20).forEach((j, idx) => {
+      const dt = j.applied_at || j.created_at || '';
+      const dateTxt = dt ? new Date(dt).toLocaleDateString('en-IN', { day: '2-digit', month: 'short' }) : '';
+      lines.push(`${idx + 1}. [${j.platform}] ${j.title} — ${j.company || 'Company'}${dateTxt ? ` (${dateTxt})` : ''}`);
+      if (j.job_url) lines.push(`   ${j.job_url}`);
+    });
+    if (applied.length > 20) {
+      lines.push(`...and ${applied.length - 20} more in your dashboard.`);
+    }
+  }
+  const result = await whatsappService.sendDirectMessage({
+    phoneNumber,
+    text: lines.join('\n'),
+  });
+  await emitLog(`Sent applied jobs summary (${applied.length} jobs) to WhatsApp ${phoneNumber}.`, 'success', 'WHATSAPP');
+  return { count: applied.length, result };
+}
+
+app.post('/api/jobs/send-summary', async (req, res) => {
+  try {
+    const settings = await getSettings();
+    const userProfile = settings.userProfile || {};
+    const phone = String(req.body?.phoneNumber || userProfile.whatsappPhone || settings.whatsappPhone || '9360157880').trim();
+    const out = await sendAppliedSummaryToWhatsApp(phone);
+    res.json({ success: true, ...out });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
 
 // SCHEDULER SERVICE INSTANCE
 const scheduler = new SchedulerService(
