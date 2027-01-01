@@ -34,7 +34,8 @@ import {
   QrCode,
   Smartphone,
   RefreshCw,
-  LogOut
+  LogOut,
+  Lock
 } from 'lucide-react';
 
 const socket = io();
@@ -58,6 +59,67 @@ function formatDateTime(dateStr) {
 }
 
 export default function App() {
+  // Authentication State
+  const [authState, setAuthState] = useState('checking'); // checking | authenticated | unauthenticated
+  const [authUser, setAuthUser] = useState('');
+  const [loginUser, setLoginUser] = useState('');
+  const [loginPass, setLoginPass] = useState('');
+  const [loginError, setLoginError] = useState('');
+  const [loginLoading, setLoginLoading] = useState(false);
+
+  useEffect(() => {
+    fetch('/api/auth/me', { credentials: 'same-origin' })
+      .then(async (r) => {
+        if (r.ok) {
+          const d = await r.json();
+          setAuthUser(d.user || '');
+          setAuthState('authenticated');
+        } else {
+          setAuthState('unauthenticated');
+        }
+      })
+      .catch(() => setAuthState('unauthenticated'));
+  }, []);
+
+  const handleLogin = async (e) => {
+    e.preventDefault();
+    setLoginError('');
+    setLoginLoading(true);
+    try {
+      const r = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ username: loginUser.trim(), password: loginPass }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        setLoginError(d.error || 'Invalid credentials.');
+        return;
+      }
+      setAuthUser(d.user || loginUser.trim());
+      setAuthState('authenticated');
+      setLoginPass('');
+      fetchWaStatus();
+    } catch (err) {
+      setLoginError(`Login failed: ${err.message}`);
+    } finally {
+      setLoginLoading(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
+    } catch {}
+    setAuthUser('');
+    setAuthState('unauthenticated');
+  };
+
+  // Single Test WhatsApp Message State
+  const [testWaPhone, setTestWaPhone] = useState('');
+  const [testWaMessage, setTestWaMessage] = useState('Hello! This is a test message from JobAutomatic WhatsApp engine.');
+  const [testWaSending, setTestWaSending] = useState(false);
   // Settings & Parameters State
   const [settings, setSettings] = useState({
     jobRole: 'Full Stack Developer',
@@ -121,13 +183,14 @@ export default function App() {
   };
 
   useEffect(() => {
+    if (authState !== 'authenticated') return;
     fetchWaStatus();
-    fetch('/api/whatsapp/bulk-status').then(r => r.json()).then(d => d && setBulkProgress(d)).catch(() => {});
+    fetch('/api/whatsapp/bulk-status', { credentials: 'same-origin' }).then(r => r.ok ? r.json() : null).then(d => d && setBulkProgress(d)).catch(() => {});
     socket.on('whatsapp_bulk_progress', (d) => setBulkProgress(d));
     return () => {
       socket.off('whatsapp_bulk_progress');
     };
-  }, []);
+  }, [authState]);
 
   useEffect(() => {
     if (waStatus.status !== 'booting' && waStatus.status !== 'qr') return;
@@ -208,6 +271,39 @@ export default function App() {
     await fetch('/api/whatsapp/bulk-stop', { method: 'POST' });
   };
 
+  const handleSendTestWa = async () => {
+    setWaNotice(null);
+    const phone = testWaPhone.trim();
+    const msg = testWaMessage.trim();
+    if (!phone || !msg) {
+      setWaNotice({ type: 'error', text: 'Enter a test phone number and message first.' });
+      return;
+    }
+    setTestWaSending(true);
+    try {
+      const res = await fetch('/api/whatsapp/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({
+          phoneNumber: phone,
+          text: msg,
+          attachResume: bulkAttachResume,
+        }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setWaNotice({ type: 'error', text: d.error || `Test message failed (HTTP ${res.status}).` });
+      } else {
+        setWaNotice({ type: 'success', text: `Test message sent successfully to ${phone}!` });
+      }
+    } catch (err) {
+      setWaNotice({ type: 'error', text: `Test message error: ${err.message}` });
+    } finally {
+      setTestWaSending(false);
+    }
+  };
+
   // System Execution State
   const [isRunning, setIsRunning] = useState(false);
   const [stats, setStats] = useState({ discovered: 0, applied: 0, failed: 0, skippedStale: 0 });
@@ -227,18 +323,20 @@ export default function App() {
       .catch(() => {});
   };
 
-  // Fetch initial state
+  // Fetch initial state (only after login)
   useEffect(() => {
-    fetch('/api/settings').then(res => res.json()).then(data => data && setSettings(prev => ({ ...prev, ...data })));
-    fetch('/api/schedule').then(res => res.json()).then(data => data && setScheduleSettings(data)).catch(() => {});
-    fetch('/api/stats').then(res => res.json()).then(data => {
+    if (authState !== 'authenticated') return;
+    fetch('/api/settings', { credentials: 'same-origin' }).then(res => res.ok ? res.json() : null).then(data => data && setSettings(prev => ({ ...prev, ...data }))).catch(() => {});
+    fetch('/api/schedule', { credentials: 'same-origin' }).then(res => res.ok ? res.json() : null).then(data => data && setScheduleSettings(data)).catch(() => {});
+    fetch('/api/stats', { credentials: 'same-origin' }).then(res => res.ok ? res.json() : null).then(data => {
+      if (!data) return;
       setStats(data);
       setIsRunning(data.isRunning);
-    });
-    fetch('/api/jobs').then(res => res.json()).then(data => setJobs(data || []));
-    fetch('/api/logs').then(res => res.json()).then(data => setLogs(data || []));
+    }).catch(() => {});
+    fetch('/api/jobs', { credentials: 'same-origin' }).then(res => res.ok ? res.json() : null).then(data => Array.isArray(data) && setJobs(data)).catch(() => {});
+    fetch('/api/logs', { credentials: 'same-origin' }).then(res => res.ok ? res.json() : null).then(data => Array.isArray(data) && setLogs(data)).catch(() => {});
     fetchSessionStatuses();
-  }, []);
+  }, [authState]);
 
   // Socket.IO Listeners
   useEffect(() => {
@@ -367,6 +465,76 @@ export default function App() {
 
   const weekDays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
+  if (authState === 'checking') {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-6">
+        <div className="text-slate-300 text-sm font-medium flex items-center gap-2">
+          <RefreshCw className="w-4 h-4 animate-spin text-indigo-400" /> Checking session...
+        </div>
+      </div>
+    );
+  }
+
+  if (authState !== 'authenticated') {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-4">
+        <div className="glass-card w-full max-w-md rounded-2xl p-6 sm:p-8 border border-indigo-500/30 shadow-2xl space-y-6">
+          <div className="flex flex-col items-center text-center gap-3">
+            <div className="w-12 h-12 rounded-2xl bg-indigo-600/20 border border-indigo-500/40 flex items-center justify-center text-indigo-400">
+              <Lock className="w-6 h-6" />
+            </div>
+            <div>
+              <h1 className="text-xl font-bold bg-gradient-to-r from-indigo-400 via-purple-400 to-pink-400 bg-clip-text text-transparent">
+                JobAutomatic Admin Login
+              </h1>
+              <p className="text-xs text-slate-400 mt-1">Sign in to access the automation &amp; WhatsApp dashboard</p>
+            </div>
+          </div>
+
+          {loginError && (
+            <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs font-semibold text-center">
+              {loginError}
+            </div>
+          )}
+
+          <form onSubmit={handleLogin} className="space-y-4">
+            <div>
+              <label className="block text-[11px] font-bold text-slate-300 mb-1.5">Username or Email</label>
+              <input
+                type="text"
+                required
+                autoFocus
+                value={loginUser}
+                onChange={(e) => setLoginUser(e.target.value)}
+                placeholder="admin@bahad.zamzy.in"
+                className="w-full rounded-xl bg-slate-950/70 border border-slate-800 px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-300 mb-1.5">Password</label>
+              <input
+                type="password"
+                required
+                value={loginPass}
+                onChange={(e) => setLoginPass(e.target.value)}
+                placeholder="Enter password"
+                className="w-full rounded-xl bg-slate-950/70 border border-slate-800 px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={loginLoading}
+              className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white text-sm font-bold transition inline-flex items-center justify-center gap-2"
+            >
+              {loginLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Lock className="w-4 h-4" />}
+              {loginLoading ? 'Signing in...' : 'Sign In to Dashboard'}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen p-3 sm:p-6 md:p-8 max-w-7xl mx-auto space-y-4 sm:space-y-6 touch-scroll">
       
@@ -430,6 +598,15 @@ export default function App() {
           >
             <UserCheck className="w-4 h-4 text-indigo-400" />
             Session Login Setup
+          </button>
+
+          <button
+            onClick={handleLogout}
+            title={authUser ? `Logout (${authUser})` : 'Logout'}
+            className="px-3 py-1.5 sm:py-2 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 text-xs font-semibold rounded-xl border border-rose-500/30 flex items-center gap-1.5 transition"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            Logout
           </button>
         </div>
       </header>
@@ -727,6 +904,38 @@ export default function App() {
                 )}
               </div>
             )}
+
+            {/* Single Test Message Box */}
+            <div className="mt-3 pt-3 border-t border-slate-800/80 space-y-2">
+              <div className="text-[11px] font-bold text-cyan-300 flex items-center gap-1.5">
+                <Smartphone className="w-3.5 h-3.5" /> Single Test Message (Verify Connection)
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-2">
+                <input
+                  type="text"
+                  value={testWaPhone}
+                  onChange={(e) => setTestWaPhone(e.target.value)}
+                  placeholder="9876543210 or 919876543210"
+                  className="md:col-span-4 rounded-xl bg-slate-950/70 border border-slate-800 px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500"
+                />
+                <input
+                  type="text"
+                  value={testWaMessage}
+                  onChange={(e) => setTestWaMessage(e.target.value)}
+                  placeholder="Enter sample test message..."
+                  className="md:col-span-5 rounded-xl bg-slate-950/70 border border-slate-800 px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500"
+                />
+                <button
+                  type="button"
+                  disabled={testWaSending}
+                  onClick={handleSendTestWa}
+                  className="md:col-span-3 px-3 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition"
+                >
+                  {testWaSending ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                  {testWaSending ? 'Sending...' : 'Send Test'}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       </div>

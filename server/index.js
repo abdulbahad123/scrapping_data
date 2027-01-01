@@ -5,6 +5,7 @@ import cors from 'cors';
 import path from 'path';
 import multer from 'multer';
 import fs from 'fs';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 
 import {
@@ -44,8 +45,97 @@ const io = new SocketServer(server, {
   cors: { origin: '*', methods: ['GET', 'POST'] }
 });
 
-app.use(cors());
+app.use(cors({ origin: true, credentials: true }));
 app.use(express.json());
+
+// Dashboard Authentication (configurable via environment variables)
+const ADMIN_USERNAME = (process.env.ADMIN_USERNAME || 'admin@bahad.zamzy.in').trim().toLowerCase();
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'JobAuto@2026';
+const AUTH_SECRET = process.env.AUTH_SECRET || crypto.createHash('sha256').update(`jobauto:${ADMIN_USERNAME}:${ADMIN_PASSWORD}`).digest('hex');
+const AUTH_COOKIE = 'ja_auth';
+const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+function parseCookies(req) {
+  const out = {};
+  const header = req.headers?.cookie || '';
+  header.split(';').forEach((pair) => {
+    const idx = pair.indexOf('=');
+    if (idx === -1) return;
+    const key = pair.slice(0, idx).trim();
+    const val = decodeURIComponent(pair.slice(idx + 1).trim());
+    out[key] = val;
+  });
+  return out;
+}
+
+function signAuthToken(username) {
+  const payload = Buffer.from(JSON.stringify({ u: username, exp: Date.now() + TOKEN_TTL_MS })).toString('base64url');
+  const sig = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyAuthToken(token) {
+  if (!token || typeof token !== 'string' || !token.includes('.')) return null;
+  const [payload, sig] = token.split('.');
+  const expected = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
+  if (sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) {
+    return null;
+  }
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (!data?.u || !data?.exp || Date.now() > data.exp) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+function getAuthSession(req) {
+  const cookies = parseCookies(req);
+  const bearer = (req.headers?.authorization || '').startsWith('Bearer ')
+    ? req.headers.authorization.slice(7).trim()
+    : '';
+  return verifyAuthToken(bearer || cookies[AUTH_COOKIE]);
+}
+
+app.post('/api/auth/login', (req, res) => {
+  const rawUser = String(req.body?.username || '').trim().toLowerCase();
+  const rawPass = String(req.body?.password || '');
+  const validUser = rawUser === ADMIN_USERNAME || rawUser === 'admin';
+  if (!validUser || rawPass !== ADMIN_PASSWORD) {
+    return res.status(401).json({ error: 'Invalid username or password.' });
+  }
+  const token = signAuthToken(ADMIN_USERNAME);
+  res.setHeader(
+    'Set-Cookie',
+    `${AUTH_COOKIE}=${encodeURIComponent(token)}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${Math.floor(TOKEN_TTL_MS / 1000)}`
+  );
+  return res.json({ authenticated: true, user: ADMIN_USERNAME, token });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  res.setHeader('Set-Cookie', `${AUTH_COOKIE}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0`);
+  return res.json({ authenticated: false });
+});
+
+app.get('/api/auth/me', (req, res) => {
+  const session = getAuthSession(req);
+  if (!session) {
+    return res.status(401).json({ authenticated: false });
+  }
+  return res.json({ authenticated: true, user: session.u });
+});
+
+// Protect all other /api/* routes
+app.use('/api', (req, res, next) => {
+  if (req.path.startsWith('/auth/')) return next();
+  const session = getAuthSession(req);
+  if (!session) {
+    return res.status(401).json({ error: 'Unauthorized. Please login first.' });
+  }
+  req.authUser = session.u;
+  return next();
+});
 
 // File upload setup for resumes
 const resumesDir = path.join(__dirname, '../user_data/resumes');
