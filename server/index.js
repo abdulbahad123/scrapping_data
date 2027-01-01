@@ -293,6 +293,151 @@ app.post('/api/schedule', async (req, res) => {
   res.json({ success: true });
 });
 
+// WHATSAPP QR CONNECTION & BULK MESSAGING ROUTES
+let bulkState = {
+  running: false,
+  stopRequested: false,
+  total: 0,
+  sent: 0,
+  failed: 0,
+  results: [],
+};
+
+app.get('/api/whatsapp/status', (req, res) => {
+  res.json(whatsappService.getStatus());
+});
+
+app.post('/api/whatsapp/connect', async (req, res) => {
+  try {
+    const status = await whatsappService.connect();
+    await emitLog('WhatsApp QR connection initiated.', 'info', 'WHATSAPP');
+    res.json(status);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/whatsapp/logout', async (req, res) => {
+  await whatsappService.logout();
+  await emitLog('WhatsApp device disconnected.', 'warning', 'WHATSAPP');
+  res.json({ success: true, ...whatsappService.getStatus() });
+});
+
+app.post('/api/whatsapp/send', async (req, res) => {
+  try {
+    const { phoneNumber, text, attachResume } = req.body || {};
+    if (!phoneNumber || !text) {
+      return res.status(400).json({ error: 'phoneNumber and text are required.' });
+    }
+    const settings = await getSettings();
+    const resumePath = attachResume ? settings.resumePath : null;
+    const result = await whatsappService.sendDirectMessage({
+      phoneNumber,
+      text,
+      resumePath,
+    });
+    await emitLog(`Sent WhatsApp message to ${phoneNumber}`, 'success', 'WHATSAPP');
+    res.json({ success: true, result });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/whatsapp/bulk-status', (req, res) => {
+  res.json(bulkState);
+});
+
+app.post('/api/whatsapp/bulk-stop', (req, res) => {
+  if (bulkState.running) {
+    bulkState.stopRequested = true;
+  }
+  res.json({ success: true });
+});
+
+app.post('/api/whatsapp/bulk', async (req, res) => {
+  if (bulkState.running) {
+    return res.status(400).json({ error: 'A bulk WhatsApp campaign is already running.' });
+  }
+  if (whatsappService.status !== 'open') {
+    return res.status(400).json({ error: 'WhatsApp is not connected. Please scan the QR code first.' });
+  }
+
+  const {
+    numbers = [],
+    text = '',
+    attachResume = false,
+    delaySeconds = null,
+    minDelaySeconds = 15,
+    maxDelaySeconds = 45,
+  } = req.body || {};
+  const list = (Array.isArray(numbers) ? numbers : String(numbers).split(/[\n,;]+/))
+    .map((n) => String(n).trim())
+    .filter(Boolean);
+
+  if (list.length === 0 || !String(text).trim()) {
+    return res.status(400).json({ error: 'Please provide at least one phone number and a message.' });
+  }
+
+  const settings = await getSettings();
+  const resumePath = attachResume ? settings.resumePath : null;
+  const fallbackDelay = delaySeconds !== null && delaySeconds !== undefined ? Number(delaySeconds) : null;
+  const minDelaySec = Math.max(1, Number(minDelaySeconds ?? fallbackDelay ?? 15));
+  const maxDelaySec = Math.max(minDelaySec, Number(maxDelaySeconds ?? fallbackDelay ?? 45));
+
+  bulkState = {
+    running: true,
+    stopRequested: false,
+    total: list.length,
+    sent: 0,
+    failed: 0,
+    minDelaySeconds: minDelaySec,
+    maxDelaySeconds: maxDelaySec,
+    nextDelaySeconds: null,
+    results: [],
+  };
+  io.emit('whatsapp_bulk_progress', bulkState);
+  res.json({ success: true, total: list.length, minDelaySeconds: minDelaySec, maxDelaySeconds: maxDelaySec });
+
+  (async () => {
+    await emitLog(`Starting Bulk WhatsApp campaign to ${list.length} recipient(s) (anti-ban delay: ${minDelaySec}-${maxDelaySec}s)...`, 'info', 'WHATSAPP');
+    for (let i = 0; i < list.length; i++) {
+      if (bulkState.stopRequested) {
+        await emitLog('Bulk WhatsApp campaign stopped by user.', 'warning', 'WHATSAPP');
+        break;
+      }
+      const phone = list[i];
+      try {
+        await whatsappService.sendDirectMessage({ phoneNumber: phone, text, resumePath });
+        bulkState.sent++;
+        bulkState.results.push({ phone, status: 'sent' });
+        await emitLog(`[${i + 1}/${list.length}] WhatsApp sent to ${phone}`, 'success', 'WHATSAPP');
+      } catch (err) {
+        bulkState.failed++;
+        bulkState.results.push({ phone, status: 'failed', error: err.message });
+        await emitLog(`[${i + 1}/${list.length}] WhatsApp failed for ${phone}: ${err.message}`, 'error', 'WHATSAPP');
+      }
+      if (i < list.length - 1 && !bulkState.stopRequested) {
+        const randomDelaySec = Math.floor(Math.random() * (maxDelaySec - minDelaySec + 1)) + minDelaySec;
+        bulkState.nextDelaySeconds = randomDelaySec;
+        io.emit('whatsapp_bulk_progress', { ...bulkState });
+        await emitLog(`Anti-ban pause: waiting ${randomDelaySec}s before next recipient...`, 'info', 'WHATSAPP');
+        const endAt = Date.now() + randomDelaySec * 1000;
+        while (Date.now() < endAt && !bulkState.stopRequested) {
+          await new Promise((r) => setTimeout(r, Math.min(500, endAt - Date.now())));
+        }
+        bulkState.nextDelaySeconds = null;
+      } else {
+        bulkState.nextDelaySeconds = null;
+        io.emit('whatsapp_bulk_progress', { ...bulkState });
+      }
+    }
+    bulkState.running = false;
+    bulkState.nextDelaySeconds = null;
+    io.emit('whatsapp_bulk_progress', { ...bulkState });
+    await emitLog(`Bulk WhatsApp completed: ${bulkState.sent} sent, ${bulkState.failed} failed.`, 'info', 'WHATSAPP');
+  })();
+});
+
 // Serve frontend build if exists
 const clientDist = path.join(__dirname, '../client/dist');
 if (fs.existsSync(clientDist)) {
@@ -304,6 +449,10 @@ const PORT = process.env.PORT || 3001;
 server.listen(PORT, async () => {
   await getDb(); // Init database
   scheduler.start(); // Start background scheduler
+  const sessionCreds = path.join(whatsappService.getSessionPath(), 'creds.json');
+  if (fs.existsSync(sessionCreds)) {
+    whatsappService.connect().catch(() => {});
+  }
   console.log(`====================================================`);
   console.log(`🚀 JobAutomatic Server running at http://localhost:${PORT}`);
   console.log(`====================================================`);

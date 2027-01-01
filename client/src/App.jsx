@@ -30,7 +30,11 @@ import {
   Calendar,
   CalendarDays,
   AlarmClock,
-  Send
+  Send,
+  QrCode,
+  Smartphone,
+  RefreshCw,
+  LogOut
 } from 'lucide-react';
 
 const socket = io();
@@ -90,6 +94,77 @@ export default function App() {
     linkedin: false,
     indeed: false
   });
+
+  // WhatsApp QR & Bulk Sender State
+  const [waStatus, setWaStatus] = useState({ status: 'disconnected', qrDataUrl: null, user: null, lastError: null });
+  const [bulkNumbers, setBulkNumbers] = useState('');
+  const [bulkMessage, setBulkMessage] = useState('Hi! Sharing my Full Stack Developer profile & resume for any open roles.');
+  const [bulkAttachResume, setBulkAttachResume] = useState(true);
+  const [bulkMinDelay, setBulkMinDelay] = useState(15);
+  const [bulkMaxDelay, setBulkMaxDelay] = useState(45);
+  const [bulkProgress, setBulkProgress] = useState({ running: false, total: 0, sent: 0, failed: 0, nextDelaySeconds: null });
+  const [waNotice, setWaNotice] = useState(null);
+
+  const fetchWaStatus = async () => {
+    try {
+      const r = await fetch('/api/whatsapp/status');
+      if (r.ok) setWaStatus(await r.json());
+    } catch {}
+  };
+
+  useEffect(() => {
+    fetchWaStatus();
+    fetch('/api/whatsapp/bulk-status').then(r => r.json()).then(d => d && setBulkProgress(d)).catch(() => {});
+    socket.on('whatsapp_bulk_progress', (d) => setBulkProgress(d));
+    return () => {
+      socket.off('whatsapp_bulk_progress');
+    };
+  }, []);
+
+  useEffect(() => {
+    if (waStatus.status !== 'booting' && waStatus.status !== 'qr') return;
+    const timer = setInterval(fetchWaStatus, 2500);
+    return () => clearInterval(timer);
+  }, [waStatus.status]);
+
+  const handleWaConnect = async () => {
+    setWaNotice(null);
+    const r = await fetch('/api/whatsapp/connect', { method: 'POST' });
+    const d = await r.json();
+    setWaStatus(d);
+  };
+
+  const handleWaLogout = async () => {
+    setWaNotice(null);
+    const r = await fetch('/api/whatsapp/logout', { method: 'POST' });
+    const d = await r.json();
+    setWaStatus(d);
+  };
+
+  const handleStartBulkWa = async () => {
+    setWaNotice(null);
+    const res = await fetch('/api/whatsapp/bulk', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        numbers: bulkNumbers,
+        text: bulkMessage,
+        attachResume: bulkAttachResume,
+        minDelaySeconds: Math.max(1, Number(bulkMinDelay || 15)),
+        maxDelaySeconds: Math.max(Math.max(1, Number(bulkMinDelay || 15)), Number(bulkMaxDelay || 45)),
+      }),
+    });
+    const d = await res.json();
+    if (!res.ok) {
+      setWaNotice({ type: 'error', text: d.error || 'Failed to start bulk campaign.' });
+    } else {
+      setWaNotice({ type: 'success', text: `Bulk campaign started for ${d.total} recipient(s)!` });
+    }
+  };
+
+  const handleStopBulkWa = async () => {
+    await fetch('/api/whatsapp/bulk-stop', { method: 'POST' });
+  };
 
   // System Execution State
   const [isRunning, setIsRunning] = useState(false);
@@ -415,6 +490,188 @@ export default function App() {
               <h3 className="text-xl sm:text-2xl font-extrabold text-rose-400 mt-1">{stats.failed}</h3>
             </div>
             <div className="p-2 bg-rose-500/10 text-rose-400 rounded-lg"><XCircle className="w-4 h-4 sm:w-5 sm:h-5" /></div>
+          </div>
+        </div>
+      </div>
+
+      {/* WHATSAPP QR CONNECT & BULK MESSAGE SENDER */}
+      <div className="glass-card rounded-2xl p-4 sm:p-6 border border-emerald-500/30 space-y-5 bg-emerald-950/10">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-emerald-500/20 pb-3">
+          <div className="flex items-center gap-2.5">
+            <QrCode className="w-5 h-5 text-emerald-400" />
+            <div>
+              <h2 className="text-base sm:text-lg font-bold text-slate-100">WhatsApp Device Connect (QR) &amp; Bulk Sender</h2>
+              <p className="text-[11px] text-slate-400">Scan QR with WhatsApp → Linked Devices to connect and send bulk messages</p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className={`px-3 py-1 rounded-full text-[11px] font-bold uppercase border ${
+                waStatus.status === 'open'
+                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                  : waStatus.status === 'qr' || waStatus.status === 'booting'
+                  ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                  : 'bg-rose-500/15 text-rose-300 border-rose-500/40'
+              }`}
+            >
+              {waStatus.status === 'open' ? 'CONNECTED' : waStatus.status.toUpperCase()}
+            </span>
+            {waStatus.status !== 'open' ? (
+              <button
+                type="button"
+                onClick={handleWaConnect}
+                className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center gap-1.5 transition"
+              >
+                <RefreshCw className="w-3.5 h-3.5" /> Connect / Show QR
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleWaLogout}
+                className="px-3.5 py-1.5 rounded-xl bg-rose-600/80 hover:bg-rose-500 text-white text-xs font-bold inline-flex items-center gap-1.5 transition"
+              >
+                <LogOut className="w-3.5 h-3.5" /> Disconnect
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+          {/* Left: QR Code / Device Status */}
+          <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 flex flex-col items-center justify-center text-center min-h-[240px]">
+            {waStatus.status === 'open' ? (
+              <div className="space-y-2">
+                <div className="w-12 h-12 rounded-2xl bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center mx-auto text-emerald-400">
+                  <Smartphone className="w-6 h-6" />
+                </div>
+                <div className="text-sm font-bold text-emerald-300">WhatsApp Connected</div>
+                <div className="text-xs text-slate-300 font-mono">
+                  {waStatus.user?.name || 'Device'} ({String(waStatus.user?.id || '').split(':')[0]})
+                </div>
+              </div>
+            ) : waStatus.qrDataUrl ? (
+              <div className="space-y-2">
+                <img src={waStatus.qrDataUrl} alt="WhatsApp QR Code" className="w-48 h-48 rounded-xl border-2 border-emerald-500/40 bg-white p-1.5 mx-auto" />
+                <p className="text-[11px] text-amber-300 font-medium">Open WhatsApp → Linked Devices → Scan QR</p>
+              </div>
+            ) : (
+              <div className="space-y-2 text-slate-400">
+                <QrCode className="w-10 h-10 mx-auto opacity-50" />
+                <p className="text-xs">
+                  {waStatus.status === 'booting' ? 'Generating QR code...' : 'Click "Connect / Show QR" to pair your WhatsApp device.'}
+                </p>
+                {waStatus.lastError && <p className="text-[11px] text-rose-400">{waStatus.lastError}</p>}
+              </div>
+            )}
+          </div>
+
+          {/* Right: Bulk Message Form */}
+          <div className="lg:col-span-2 space-y-3">
+            {waNotice && (
+              <div
+                className={`p-2.5 rounded-xl text-xs font-semibold border ${
+                  waNotice.type === 'error'
+                    ? 'bg-rose-500/15 border-rose-500/30 text-rose-300'
+                    : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                }`}
+              >
+                {waNotice.text}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-300 mb-1">
+                  Recipient Numbers (one per line or comma-separated)
+                </label>
+                <textarea
+                  rows={4}
+                  value={bulkNumbers}
+                  onChange={(e) => setBulkNumbers(e.target.value)}
+                  placeholder={'9876543210\n919876543211'}
+                  className="w-full rounded-xl bg-slate-950/70 border border-slate-800 px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-300 mb-1">
+                  WhatsApp Message (supports {'{Hi|Hello}'} spintax)
+                </label>
+                <textarea
+                  rows={4}
+                  value={bulkMessage}
+                  onChange={(e) => setBulkMessage(e.target.value)}
+                  className="w-full rounded-xl bg-slate-950/70 border border-slate-800 px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <div className="flex flex-wrap items-center gap-4">
+                <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={bulkAttachResume}
+                    onChange={(e) => setBulkAttachResume(e.target.checked)}
+                    className="accent-emerald-500"
+                  />
+                  <span>Attach Active Resume PDF</span>
+                </label>
+                <label className="inline-flex items-center gap-1.5 text-xs text-slate-300" title="Random minimum delay between messages (anti-ban)">
+                  <span>Min Delay (s):</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={600}
+                    value={bulkMinDelay}
+                    onChange={(e) => setBulkMinDelay(Math.max(1, Number(e.target.value || 1)))}
+                    className="w-16 rounded-lg bg-slate-950/70 border border-slate-800 px-2 py-1 text-xs text-white"
+                  />
+                </label>
+                <label className="inline-flex items-center gap-1.5 text-xs text-slate-300" title="Random maximum delay between messages (anti-ban)">
+                  <span>Max Delay (s):</span>
+                  <input
+                    type="number"
+                    min={Math.max(1, Number(bulkMinDelay || 1))}
+                    max={600}
+                    value={bulkMaxDelay}
+                    onChange={(e) => setBulkMaxDelay(Math.max(Number(bulkMinDelay || 1), Number(e.target.value || 1)))}
+                    className="w-16 rounded-lg bg-slate-950/70 border border-slate-800 px-2 py-1 text-xs text-white"
+                  />
+                </label>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {bulkProgress.running ? (
+                  <button
+                    type="button"
+                    onClick={handleStopBulkWa}
+                    className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                  >
+                    <Square className="w-3.5 h-3.5" /> Stop ({bulkProgress.sent + bulkProgress.failed}/{bulkProgress.total})
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleStartBulkWa}
+                    className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                  >
+                    <Send className="w-3.5 h-3.5" /> Send Bulk WhatsApp
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {bulkProgress.total > 0 && (
+              <div className="text-[11px] text-slate-300 flex flex-wrap items-center gap-4 pt-1">
+                <span>Total: <strong>{bulkProgress.total}</strong></span>
+                <span className="text-emerald-400">Sent: <strong>{bulkProgress.sent}</strong></span>
+                <span className="text-rose-400">Failed: <strong>{bulkProgress.failed}</strong></span>
+                {bulkProgress.running && bulkProgress.nextDelaySeconds != null && (
+                  <span className="text-amber-300">Anti-ban pause: <strong>{bulkProgress.nextDelaySeconds}s</strong></span>
+                )}
+              </div>
+            )}
           </div>
         </div>
       </div>

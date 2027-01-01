@@ -1,27 +1,179 @@
-import { chromium } from 'playwright';
-import path from 'path';
 import fs from 'fs';
+import path from 'path';
 import { fileURLToPath } from 'url';
-import { exec } from 'child_process';
+import pino from 'pino';
+import QRCode from 'qrcode';
+import spintax from 'spintax';
+import makeWASocket, {
+  Browsers,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
+  useMultiFileAuthState,
+} from 'baileys';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const WHATSAPP_PROFILE_DIR = path.join(__dirname, '../../user_data/profiles/whatsapp');
+const SESSION_DIR = path.join(__dirname, '../../user_data/whatsapp_session');
+const logger = pino({ level: 'silent' });
 
-if (!fs.existsSync(WHATSAPP_PROFILE_DIR)) {
-  fs.mkdirSync(WHATSAPP_PROFILE_DIR, { recursive: true });
-}
-
-export class WhatsAppService {
+class WhatsAppService {
   constructor() {
     this.defaultPhone = '9360157880';
+    this.sock = null;
+    this.status = 'disconnected'; // disconnected | booting | qr | open
+    this.qrDataUrl = null;
+    this.user = null;
+    this.lastError = null;
+    this._connecting = false;
+  }
+
+  getSessionPath() {
+    if (!fs.existsSync(SESSION_DIR)) {
+      fs.mkdirSync(SESSION_DIR, { recursive: true });
+    }
+    return SESSION_DIR;
+  }
+
+  getStatus() {
+    return {
+      status: this.status,
+      qrDataUrl: this.qrDataUrl,
+      user: this.user,
+      lastError: this.lastError,
+    };
+  }
+
+  async connect() {
+    if (this._connecting || this.status === 'open') {
+      return this.getStatus();
+    }
+    this._connecting = true;
+    this.status = 'booting';
+    this.lastError = null;
+
+    try {
+      const sessionPath = this.getSessionPath();
+      const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
+      let version;
+      try {
+        const webInfo = await fetchLatestWaWebVersion();
+        version = webInfo?.version;
+      } catch {}
+      if (!version) {
+        try {
+          const latest = await fetchLatestBaileysVersion();
+          version = latest.version;
+        } catch {
+          version = [2, 3000, 1060696341];
+        }
+      }
+
+      const sock = makeWASocket({
+        version,
+        auth: state,
+        logger,
+        printQRInTerminal: false,
+        browser: Browsers.macOS('Desktop'),
+        connectTimeoutMs: 60000,
+        defaultQueryTimeoutMs: 45000,
+        receivedPendingNotifications: true,
+        markOnlineOnConnect: true,
+        syncFullHistory: false,
+        getMessage: async () => undefined,
+        patchMessageBeforeSending: (msg) => msg,
+      });
+
+      this.sock = sock;
+      sock.ev.on('creds.update', saveCreds);
+
+      sock.ev.on('connection.update', async (update) => {
+        const { connection, lastDisconnect, qr } = update;
+
+        if (qr) {
+          this.status = 'qr';
+          try {
+            this.qrDataUrl = await QRCode.toDataURL(qr, { width: 280, margin: 2 });
+          } catch (e) {
+            this.lastError = e.message;
+          }
+        }
+
+        if (connection === 'open') {
+          this.status = 'open';
+          this.qrDataUrl = null;
+          this.lastError = null;
+          this._connecting = false;
+          this.user = sock.user || null;
+        }
+
+        if (connection === 'close') {
+          this._connecting = false;
+          const statusCode = lastDisconnect?.error?.output?.statusCode;
+          const loggedOut = statusCode === DisconnectReason.loggedOut;
+          this.status = 'disconnected';
+          this.qrDataUrl = null;
+          this.user = null;
+
+          if (loggedOut) {
+            this.lastError = 'Logged out from WhatsApp. Please scan QR again.';
+            this.clearSessionFiles();
+          } else {
+            this.lastError = lastDisconnect?.error?.message || 'Connection closed';
+            setTimeout(() => {
+              if (this.status === 'disconnected') this.connect().catch(() => {});
+            }, 3000);
+          }
+        }
+      });
+
+      return this.getStatus();
+    } catch (err) {
+      this._connecting = false;
+      this.status = 'disconnected';
+      this.lastError = err.message;
+      throw err;
+    }
+  }
+
+  clearSessionFiles() {
+    const dir = this.getSessionPath();
+    if (fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  async logout() {
+    try {
+      if (this.sock) {
+        await this.sock.logout().catch(() => {});
+      }
+    } finally {
+      this.sock = null;
+      this.status = 'disconnected';
+      this.qrDataUrl = null;
+      this.user = null;
+      this._connecting = false;
+      this.clearSessionFiles();
+    }
   }
 
   formatPhone(phone) {
     if (!phone) return '919360157880';
-    const clean = phone.replace(/[^0-9]/g, '');
-    if (clean.length === 10) return `91${clean}`;
-    return clean;
+    let digits = String(phone).replace(/\D/g, '');
+    if (digits.length === 11 && digits.startsWith('0')) {
+      digits = digits.slice(1);
+    }
+    if (digits.length === 10 && /^[6-9]/.test(digits)) {
+      digits = `91${digits}`;
+    }
+    return digits;
+  }
+
+  formatJid(phoneNumber) {
+    const digits = this.formatPhone(phoneNumber);
+    if (!digits || digits.length < 8) return null;
+    return `${digits}@s.whatsapp.net`;
   }
 
   getWaMeLink(phone, text) {
@@ -29,62 +181,89 @@ export class WhatsAppService {
     return `https://web.whatsapp.com/send?phone=${formattedPhone}&text=${encodeURIComponent(text)}`;
   }
 
+  async sendDirectMessage({ phoneNumber, text, resumePath, resumeName }) {
+    if (!this.sock || this.status !== 'open') {
+      throw new Error('WhatsApp is not connected. Please scan the QR code first.');
+    }
+
+    let jid = this.formatJid(phoneNumber);
+    if (!jid) {
+      throw new Error(`Invalid phone number: ${phoneNumber}`);
+    }
+
+    const withTimeout = (promise, ms) =>
+      Promise.race([promise, new Promise((_, rej) => setTimeout(() => rej(new Error('Timed out')), ms))]);
+
+    let fallbackLid = null;
+    try {
+      const resList = await withTimeout(this.sock.onWhatsApp(jid), 6000);
+      const contact = Array.isArray(resList) ? resList[0] : null;
+      if (!contact || !contact.exists) {
+        throw new Error(`Number ${phoneNumber} is not registered on WhatsApp`);
+      }
+      if (contact.jid && String(contact.jid).endsWith('@s.whatsapp.net')) {
+        jid = contact.jid;
+      }
+      if (contact.lid) {
+        fallbackLid = contact.lid;
+      }
+    } catch (err) {
+      if (err.message.includes('not registered on WhatsApp')) throw err;
+    }
+
+    try {
+      await withTimeout(this.sock.presenceSubscribe(jid), 2500);
+      await withTimeout(this.sock.sendPresenceUpdate('composing', jid), 1500);
+      await new Promise((r) => setTimeout(r, 250));
+      await withTimeout(this.sock.sendPresenceUpdate('paused', jid), 1500);
+    } catch {}
+
+    const finalText = spintax.unspin(String(text || ''));
+
+    const doSend = async (targetJid) => {
+      const sentText = await this.sock.sendMessage(targetJid, { text: finalText });
+      if (resumePath && fs.existsSync(resumePath)) {
+        const buffer = fs.readFileSync(resumePath);
+        await this.sock.sendMessage(targetJid, {
+          document: buffer,
+          mimetype: 'application/pdf',
+          fileName: resumeName || path.basename(resumePath),
+        });
+      }
+      return {
+        jid: targetJid,
+        messageId: sentText?.key?.id || null,
+      };
+    };
+
+    try {
+      return await doSend(jid);
+    } catch (err) {
+      if (fallbackLid && String(err.message).includes('bad-request')) {
+        return await doSend(fallbackLid);
+      }
+      throw err;
+    }
+  }
+
   async sendWhatsAppMessage(phone, text, onLog = console.log) {
     const formattedPhone = this.formatPhone(phone || this.defaultPhone);
     const targetUrl = `https://web.whatsapp.com/send?phone=${formattedPhone}&text=${encodeURIComponent(text)}`;
-    const desktopApiUrl = `https://api.whatsapp.com/send/?phone=${formattedPhone}&text=${encodeURIComponent(text)}`;
 
-    onLog(`[WHATSAPP AUTOMATION] Dispatching message to +${formattedPhone}...`);
-
-    // 1. Auto-launch WhatsApp link directly on desktop
-    try {
-      exec(`start "" "${desktopApiUrl}"`, (err) => {
-        if (err) onLog(`[WHATSAPP LAUNCH NOTE] ${err.message}`, 'warning');
-      });
-    } catch {
-      // Ignore shell launcher error
-    }
-
-    // 2. Playwright Automated WhatsApp Web Message Sender
-    try {
-      const context = await chromium.launchPersistentContext(WHATSAPP_PROFILE_DIR, {
-        headless: false,
-        viewport: { width: 1050, height: 750 },
-        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-        args: ['--no-sandbox', '--disable-setuid-sandbox']
-      });
-
-      const page = await context.newPage();
-      onLog(`[WHATSAPP AUTOMATION] Navigating to WhatsApp Web chat for +${formattedPhone}...`);
-
-      await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 35000 }).catch(() => {});
-      await page.waitForTimeout(4000);
-
-      // Wait for send button or chat input box
-      const sendBtn = await page.waitForSelector('span[data-icon="send"], button[aria-label="Send"], button:has-text("Send")', { timeout: 12000 }).catch(() => null);
-
-      if (sendBtn) {
-        await sendBtn.click({ force: true }).catch(() => {});
-        await page.waitForTimeout(2500);
-        onLog(`[WHATSAPP AUTOMATION SUCCESS] Automatically clicked SEND button for +${formattedPhone}!`, 'success');
-      } else {
-        const chatInput = await page.$('div[contenteditable="true"][data-tab="10"], div[contenteditable="true"]').catch(() => null);
-        if (chatInput) {
-          await chatInput.focus().catch(() => {});
-          await page.keyboard.press('Enter').catch(() => {});
-          await page.waitForTimeout(2500);
-          onLog(`[WHATSAPP AUTOMATION SUCCESS] Auto-sent message via Enter key for +${formattedPhone}!`, 'success');
-        } else {
-          onLog(`[WHATSAPP NOTE] QR code scan required on WhatsApp Web. Target URL generated.`, 'warning');
-        }
+    if (this.sock && this.status === 'open') {
+      try {
+        onLog(`[WHATSAPP QR] Sending message to +${formattedPhone}...`);
+        const result = await this.sendDirectMessage({ phoneNumber: formattedPhone, text });
+        onLog(`[WHATSAPP SUCCESS] Sent message to +${formattedPhone}!`, 'success');
+        return { success: true, waLink: targetUrl, text, phone: formattedPhone, ...result };
+      } catch (err) {
+        onLog(`[WHATSAPP ERROR] Failed for +${formattedPhone}: ${err.message}`, 'error');
+        return { success: false, error: err.message, waLink: targetUrl, text, phone: formattedPhone };
       }
-
-      await context.close().catch(() => {});
-      return { success: true, waLink: targetUrl, text, phone: formattedPhone };
-    } catch (err) {
-      onLog(`[WHATSAPP NOTE] Browser automation step completed: ${err.message}`, 'info');
-      return { success: true, waLink: targetUrl, text, phone: formattedPhone };
     }
+
+    onLog(`[WHATSAPP NOTE] Connect WhatsApp via QR Code in dashboard to auto-send to +${formattedPhone}.`, 'warning');
+    return { success: false, waLink: targetUrl, text, phone: formattedPhone };
   }
 
   async sendAppliedAlert(job, phone = this.defaultPhone, onLog = console.log) {
