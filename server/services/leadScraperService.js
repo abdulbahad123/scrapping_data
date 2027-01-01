@@ -80,20 +80,35 @@ export class LeadScraperService {
     try {
       browser = await chromium.launch({
         headless: true,
-        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
+        args: [
+          '--no-sandbox',
+          '--disable-setuid-sandbox',
+          '--disable-dev-shm-usage',
+          '--disable-gpu',
+          '--disable-extensions',
+          '--disable-blink-features=AutomationControlled',
+        ],
       });
 
       const context = await browser.newContext({
         viewport: { width: 1280, height: 900 },
         locale: 'en-IN',
+        ignoreHTTPSErrors: true,
         userAgent:
-          'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+          'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
       });
       const page = await context.newPage();
 
+      // Hide webdriver flag
+      await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+      });
+
       const mapsUrl = `https://www.google.com/maps/search/${encodeURIComponent(searchQuery)}?hl=en&gl=in`;
-      await page.goto(mapsUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
-      await page.waitForTimeout(3000);
+      await page.goto(mapsUrl, { waitUntil: 'load', timeout: 60000 }).catch(async () => {
+        await page.goto(mapsUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      });
+      await page.waitForTimeout(5000);
 
       // Handle Google consent / cookie interstitial on datacenter IPs
       try {
@@ -109,14 +124,15 @@ export class LeadScraperService {
       } catch {}
 
       const feedSelector = 'div[role="feed"]';
-      let hasFeed = await page.waitForSelector(feedSelector, { timeout: 18000 }).catch(() => null);
+      let hasFeed = await page.waitForSelector(feedSelector, { timeout: 22000 }).catch(() => null);
       if (!hasFeed) {
         // Fallback: check if result cards exist even without role="feed"
         const cardCount = await page.locator('a.hfpxzc').count().catch(() => 0);
         if (cardCount === 0) {
           const finalUrl = page.url();
           const finalTitle = await page.title().catch(() => 'unknown');
-          const msg = `No Google Maps results feed found for "${searchQuery}" (title: "${finalTitle}", url: ${finalUrl.slice(0, 120)}).`;
+          const bodySnippet = await page.evaluate(() => (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 140)).catch(() => '');
+          const msg = `No Google Maps results feed found for "${searchQuery}" (title: "${finalTitle}", snippet: "${bodySnippet || 'empty'}", url: ${finalUrl.slice(0, 100)}).`;
           await onLog?.(msg, 'warning', 'SCRAPER');
           this.state.error = msg;
           return this.getState();
