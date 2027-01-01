@@ -91,17 +91,37 @@ export class LeadScraperService {
       });
       const page = await context.newPage();
 
-      const mapsUrl = `https://www.google.com/maps/search/${encodeURIComponent(searchQuery)}`;
+      const mapsUrl = `https://www.google.com/maps/search/${encodeURIComponent(searchQuery)}?hl=en&gl=in`;
       await page.goto(mapsUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
-      await page.waitForTimeout(3500);
+      await page.waitForTimeout(3000);
+
+      // Handle Google consent / cookie interstitial on datacenter IPs
+      try {
+        const curUrl = page.url();
+        if (curUrl.includes('consent.google') || (await page.locator('button:has-text("Accept all"), button:has-text("I agree"), form[action*="consent"] button').count()) > 0) {
+          await page.locator('button:has-text("Accept all"), button:has-text("I agree"), button:has-text("Reject all")').first().click({ timeout: 5000 }).catch(() => {});
+          await page.waitForTimeout(3000);
+          if (!page.url().includes('/maps/search/')) {
+            await page.goto(mapsUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+            await page.waitForTimeout(3000);
+          }
+        }
+      } catch {}
 
       const feedSelector = 'div[role="feed"]';
-      const hasFeed = await page.waitForSelector(feedSelector, { timeout: 15000 }).catch(() => null);
+      let hasFeed = await page.waitForSelector(feedSelector, { timeout: 18000 }).catch(() => null);
       if (!hasFeed) {
-        const msg = `No Google Maps results feed found for "${searchQuery}".`;
-        await onLog?.(msg, 'warning', 'SCRAPER');
-        this.state.error = msg;
-        return this.getState();
+        // Fallback: check if result cards exist even without role="feed"
+        const cardCount = await page.locator('a.hfpxzc').count().catch(() => 0);
+        if (cardCount === 0) {
+          const finalUrl = page.url();
+          const finalTitle = await page.title().catch(() => 'unknown');
+          const msg = `No Google Maps results feed found for "${searchQuery}" (title: "${finalTitle}", url: ${finalUrl.slice(0, 120)}).`;
+          await onLog?.(msg, 'warning', 'SCRAPER');
+          this.state.error = msg;
+          return this.getState();
+        }
+        hasFeed = true;
       }
 
       const seenUrls = new Set();
@@ -109,7 +129,7 @@ export class LeadScraperService {
       let staleScrolls = 0;
 
       while (this.state.saved < maxTarget && staleScrolls < 10 && !this.stopRequested) {
-        const cards = await page.$$(`${feedSelector} a.hfpxzc`);
+        const cards = await page.$$(`${feedSelector} a.hfpxzc, a.hfpxzc`);
         let foundNew = false;
 
         for (const card of cards) {
