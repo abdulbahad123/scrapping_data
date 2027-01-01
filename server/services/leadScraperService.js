@@ -97,6 +97,23 @@ export class LeadScraperService {
         userAgent:
           'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
       });
+
+      // Pre-set Google consent cookies so datacenter IPs skip the 302 consent.google.com redirect
+      await context.addCookies([
+        {
+          name: 'CONSENT',
+          value: 'YES+cb.20210720-07-p0.en+FX+410',
+          domain: '.google.com',
+          path: '/',
+        },
+        {
+          name: 'SOCS',
+          value: 'CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg',
+          domain: '.google.com',
+          path: '/',
+        },
+      ]);
+
       const page = await context.newPage();
 
       // Hide webdriver flag
